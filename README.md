@@ -323,12 +323,6 @@ or down depending on bug reports and what people ask for.
 
 The full roadmap for future features can be found [here](ROADMAP.md).
 
-### In Development
-- [ ] Static effects that don't depend on audio. (LFO)
-- [ ] Particles in the background with custom effects.
-- [ ] Reactions (When X, do Y).
-- [ ] Modulation grid.
-
 ## Troubleshooting
 
 - **The bars don't move.** Check that the source button says the right device.

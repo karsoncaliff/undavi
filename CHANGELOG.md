@@ -6,7 +6,7 @@ All notable changes to Undavi are listed here. The format follows
 
 ## [Unreleased]
 
-## [1.0.0-beta] - 2026-12-07
+## [1.0.0-beta] - 2026-12-08
 
 ### Added
 
