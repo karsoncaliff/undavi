@@ -1,6 +1,6 @@
 [package]
 name = "undavi"
-version = "1.0.0-alpha.2"
+version = "1.0.0-beta"
 edition = "2024"
 rust-version = "1.90"
 description = "An audio visualizer for your desktop, with media art, playback controls and synced lyrics"
@@ -42,6 +42,20 @@ ureq = { version = "3", features = ["json"] }
 # The same version wgpu uses; checks custom background shaders before they reach
 # the GPU (see src/shaders/mod.rs).
 naga = { version = "27.0.3", features = ["wgsl-in"] }
+# Already built in for iced's SVG support; for zips of presets (see src/zip.rs).
+flate2 = "1.1"
+# Playing audio files: mp3, FLAC, WAV and Ogg Vorbis, with their tags (see src/audio/file.rs).
+symphonia = { version = "0.6", default-features = false, features = [
+    "mp3",
+    "flac",
+    "wav",
+    "pcm",
+    "adpcm",
+    "ogg",
+    "vorbis",
+    "id3v1",
+    "id3v2",
+] }
 
 [target.'cfg(target_os = "linux")'.dependencies]
 mpris = "2.1.0"
@@ -66,15 +80,19 @@ windows = { version = "0.62.2", features = [
     "Win32_Media_Multimedia",
     "Win32_Security",
     "Win32_Security_Cryptography",
+    "Win32_Storage_FileSystem",
     "Win32_Storage_Packaging_Appx",
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Console",
     "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
     "Win32_System_Variant",
     "Win32_UI_Shell",
+    "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
@@ -92,3 +110,5 @@ iced_test = "0.14"
 # out; see vendor/iced_wgpu/PATCHED.md.
 [patch.crates-io]
 iced_wgpu = { path = "vendor/iced_wgpu" }
+# symphonia 0.6.1 drops a WAV file's tags; see vendor/symphonia-format-riff/PATCHED.md.
+symphonia-format-riff = { path = "vendor/symphonia-format-riff" }

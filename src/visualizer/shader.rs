@@ -1,10 +1,13 @@
 //! The visualizer on the GPU: a custom wgpu primitive drawn by iced's `shader`
 //! widget, inside the stage. Every visualizer (Bars, Radial, Wave and custom
 //! ones) is one full-area pass of its shader, blended over the background; see
-//! `assets/shaders/visualizer.wgsl` for what it gets.
+//! `assets/shaders/visualizer.wgsl` for what it gets. With shader effects, it's drawn
+//! into a texture first, the effects run over it, and the result is blended over the
+//! background instead (`effects.rs`).
 
 use crate::backdrop::{Cover, Place, cover_format, upload_cover};
-use crate::shaders::Compiled;
+use crate::effects::{self, Stack};
+use crate::shaders::{self, Compiled};
 use iced::Rectangle;
 use iced::futures::FutureExt;
 use iced::wgpu;
@@ -28,19 +31,25 @@ pub struct Primitive {
     pub settings: Vec<u8>,
     pub cover: Option<Cover>,
     pub shader: Compiled,
+    /// The shader effects over it, in order.
+    pub effects: Vec<effects::Pass>,
 }
 
 fn bytes(values: &[f32]) -> Vec<u8> {
     values.iter().flat_map(|v| v.to_ne_bytes()).collect()
 }
 
-/// One picture: its buffers, and what `prepare` set up for `draw`.
+/// One picture: its buffers, and what `prepare` set up for `draw` (or `render`).
 struct Picture {
     uniforms: wgpu::Buffer,
     settings: wgpu::Buffer,
     settings_size: u64,
-    shader: Option<u64>,
+    /// The visualizer's pipeline: its shader id, and whether it draws into the
+    /// effects' texture.
+    shader: Option<(u64, bool)>,
     bind: Option<wgpu::BindGroup>,
+    /// The shader effects over it.
+    effects: Stack,
 }
 
 impl Picture {
@@ -51,6 +60,7 @@ impl Picture {
             settings_size: 16,
             shader: None,
             bind: None,
+            effects: Stack::default(),
         }
     }
 }
@@ -58,9 +68,12 @@ impl Picture {
 pub struct Pipeline {
     format: wgpu::TextureFormat,
     layout: wgpu::BindGroupLayout,
-    /// Pipelines by shader id (`None`: it didn't build), and whether this frame
-    /// used them.
-    pipelines: HashMap<u64, (Option<wgpu::RenderPipeline>, bool)>,
+    /// Pipelines by shader id and whether they draw into the effects' texture
+    /// (`None`: it didn't build), and whether this frame used them.
+    pipelines: HashMap<(u64, bool), (Option<wgpu::RenderPipeline>, bool)>,
+    /// What effects bind: the visualizer's bindings and the texture before them.
+    effect_layout: wgpu::BindGroupLayout,
+    effects: effects::Pipelines,
     /// The picture in each place it's drawn, and whether this frame drew it.
     pictures: HashMap<Place, (Picture, bool)>,
     sampler: wgpu::Sampler,
@@ -90,24 +103,28 @@ impl shader::Pipeline for Pipeline {
             has_dynamic_offset: false,
             min_binding_size: None,
         };
+        let texture = wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::D2,
+            multisampled: false,
+        };
+        let entries = [
+            entry(0, uniform),
+            entry(1, texture),
+            entry(
+                2,
+                wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+            ),
+            entry(3, uniform),
+            entry(shaders::VISUALIZER_IMAGE_BINDING, texture),
+        ];
         let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("undavi visualizer"),
-            entries: &[
-                entry(0, uniform),
-                entry(
-                    1,
-                    wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                ),
-                entry(
-                    2,
-                    wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                ),
-                entry(3, uniform),
-            ],
+            entries: &entries[..4],
+        });
+        let effect_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("undavi visualizer effect"),
+            entries: &entries,
         });
         let blank = upload_cover(
             device,
@@ -121,6 +138,17 @@ impl shader::Pipeline for Pipeline {
         );
         Self {
             format,
+            effects: effects::Pipelines::new(
+                device,
+                &effect_layout,
+                "undavi_vs_full",
+                "undavi visualizer effect",
+                format,
+                // Effects work on the colors as they are; the pass onto the window
+                // converts.
+                format.is_srgb(),
+            ),
+            effect_layout,
             layout,
             pipelines: HashMap::new(),
             pictures: HashMap::new(),
@@ -141,16 +169,29 @@ impl shader::Pipeline for Pipeline {
         self.pictures.retain(|_, (_, used)| std::mem::take(used));
         self.covers.retain(|_, (_, used)| std::mem::take(used));
         self.pipelines.retain(|_, (_, used)| std::mem::take(used));
+        self.effects.trim();
     }
 }
 
 impl Pipeline {
-    /// The pipeline for `shader`, built the first time it's seen. Shaders are
-    /// checked before they get here, but an error the GPU still finds is caught
-    /// (not fatal); nothing is drawn then.
-    fn pipeline(&mut self, device: &wgpu::Device, shader: &Compiled) -> Option<u64> {
-        let (layout, format) = (&self.layout, self.format);
-        let entry = self.pipelines.entry(shader.id).or_insert_with(|| {
+    /// The pipeline for `shader`, drawing onto the window or into the effects'
+    /// texture, built the first time it's seen. Shaders are checked before they get
+    /// here, but an error the GPU still finds is caught (not fatal); nothing is drawn
+    /// then.
+    fn pipeline(
+        &mut self,
+        device: &wgpu::Device,
+        shader: &Compiled,
+        into_effects: bool,
+    ) -> Option<(u64, bool)> {
+        let layout = &self.layout;
+        let format = if into_effects {
+            effects::FORMAT
+        } else {
+            self.format
+        };
+        let key = (shader.id, into_effects);
+        let entry = self.pipelines.entry(key).or_insert_with(|| {
             device.push_error_scope(wgpu::ErrorFilter::Validation);
             let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
                 label: Some("undavi visualizer"),
@@ -206,7 +247,7 @@ impl Pipeline {
             }
         });
         entry.1 = true;
-        entry.0.is_some().then_some(shader.id)
+        entry.0.is_some().then_some(key)
     }
 }
 
@@ -221,14 +262,17 @@ impl shader::Primitive for Primitive {
         bounds: &Rectangle,
         viewport: &Viewport,
     ) {
-        let shader = pipeline.pipeline(device, &self.shader);
+        let with_effects = !self.effects.is_empty();
+        let shader = pipeline.pipeline(device, &self.shader, with_effects);
         let mut uniforms = self.uniforms.clone();
         uniforms.resize(UNIFORM_FLOATS, 0.0);
         // The preview is drawn smaller than it's laid out, so a screen pixel covers
         // more than the display's scale factor says.
         let physical = (bounds.width * viewport.scale_factor()).max(1.0);
         uniforms[PIXEL_SIZE] = uniforms[WIDTH] / physical;
-        uniforms[SRGB_FLAG] = if pipeline.format.is_srgb() { 1.0 } else { 0.0 };
+        // Effects work on the colors as they are; the pass onto the window converts.
+        let srgb = pipeline.format.is_srgb() && !with_effects;
+        uniforms[SRGB_FLAG] = f32::from(u8::from(srgb));
         let entry = pipeline
             .pictures
             .entry(self.place)
@@ -259,10 +303,10 @@ impl shader::Primitive for Primitive {
             .as_ref()
             .and_then(|c| pipeline.covers.get(&c.id))
             .map_or(&pipeline.blank, |(v, _)| v);
-        let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("undavi visualizer"),
-            layout: &pipeline.layout,
-            entries: &[
+        // The visualizer's own bindings, then (for an effect) its settings and the
+        // texture it reads.
+        let bind = |layout, extra: Option<(&wgpu::Buffer, &wgpu::TextureView)>| {
+            let mut entries = vec![
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: picture.uniforms.as_entire_binding(),
@@ -277,23 +321,68 @@ impl shader::Primitive for Primitive {
                 },
                 wgpu::BindGroupEntry {
                     binding: 3,
-                    resource: picture.settings.as_entire_binding(),
+                    resource: extra
+                        .map_or(&picture.settings, |(s, _)| s)
+                        .as_entire_binding(),
                 },
-            ],
-        });
+            ];
+            if let Some((_, image)) = extra {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: shaders::VISUALIZER_IMAGE_BINDING,
+                    resource: wgpu::BindingResource::TextureView(image),
+                });
+            }
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("undavi visualizer"),
+                layout,
+                entries: &entries,
+            })
+        };
         picture.shader = shader;
-        picture.bind = Some(bind);
+        picture.bind = Some(bind(&pipeline.layout, None));
+
+        let place = *bounds * viewport.scale_factor();
+        picture.effects.prepare(
+            device,
+            queue,
+            &mut pipeline.effects,
+            &self.effects,
+            [place.x, place.y, place.width, place.height],
+            |settings, image| bind(&pipeline.effect_layout, Some((settings, image))),
+        );
     }
 
     fn draw(&self, pipeline: &Pipeline, pass: &mut wgpu::RenderPass<'_>) -> bool {
-        if let Some((picture, _)) = pipeline.pictures.get(&self.place)
-            && let (Some(id), Some(bind)) = (picture.shader, &picture.bind)
-            && let Some((Some(built), _)) = pipeline.pipelines.get(&id)
+        let Some((picture, _)) = pipeline.pictures.get(&self.place) else {
+            return true;
+        };
+        // With shader effects, `render` draws it.
+        if picture.effects.active() {
+            return false;
+        }
+        if let (Some(key), Some(bind)) = (picture.shader, &picture.bind)
+            && let Some((Some(built), _)) = pipeline.pipelines.get(&key)
         {
             pass.set_bind_group(0, bind, &[]);
             pass.set_pipeline(built);
             pass.draw(0..3, 0..1);
         }
         true
+    }
+
+    fn render(
+        &self,
+        pipeline: &Pipeline,
+        encoder: &mut wgpu::CommandEncoder,
+        target: &wgpu::TextureView,
+        clip_bounds: &Rectangle<u32>,
+    ) {
+        let Some((picture, _)) = pipeline.pictures.get(&self.place) else {
+            return;
+        };
+        let first = (picture.shader)
+            .and_then(|key| pipeline.pipelines.get(&key)?.0.as_ref())
+            .zip(picture.bind.as_ref());
+        (picture.effects).render(encoder, &pipeline.effects, first, target, clip_bounds);
     }
 }

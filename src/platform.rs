@@ -14,6 +14,10 @@ pub struct Platform {
     pub always_on_top: bool,
     /// Installing new releases: there are release builds for x86-64 Linux and Windows.
     pub updates: bool,
+    /// Files dropped on the window. winit (0.30) doesn't take them from Wayland.
+    pub drops: bool,
+    /// Playing a song from a file: there's an Open dialog to pick it with.
+    pub files: bool,
 }
 
 impl Platform {
@@ -25,6 +29,8 @@ impl Platform {
                 any(target_os = "linux", windows),
                 target_arch = "x86_64"
             )),
+            drops: !on_wayland(),
+            files: crate::dialog::AVAILABLE,
         }
     }
 
@@ -35,6 +41,8 @@ impl Platform {
             media: true,
             always_on_top: true,
             updates: true,
+            drops: true,
+            files: true,
         }
     }
 }

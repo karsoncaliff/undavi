@@ -48,6 +48,8 @@ UninstallDisplayIcon={app}\bin\undavi.exe
 WizardStyle=modern
 Compression=lzma2/max
 SolidCompression=yes
+; Tells File Explorer about the file types below.
+ChangesAssociations=yes
 
 [Tasks]
 Name: desktopicon; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
@@ -76,6 +78,18 @@ Name: "{autodesktop}\Undavi"; Filename: "{app}\bin\undavi.exe"; Comment: "Music 
 [Registry]
 ; install.ps1's entry under "Installed apps", if it was here first.
 Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Uninstall\Undavi"; ValueType: none; Flags: deletekey dontcreatekey; Check: ScriptWasHere
+; Presets (.usp) and preset groups (.ugp) open with Undavi, which adds them; install.ps1
+; registers the same.
+Root: HKCU; Subkey: "Software\Classes\Undavi.Preset"; ValueType: string; ValueName: ""; ValueData: "Undavi preset"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Undavi.Preset\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\bin\undavi.exe,0"
+Root: HKCU; Subkey: "Software\Classes\Undavi.Preset\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\bin\undavi.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\.usp"; ValueType: string; ValueName: ""; ValueData: "Undavi.Preset"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\.usp\OpenWithProgids"; ValueType: string; ValueName: "Undavi.Preset"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\Undavi.PresetGroup"; ValueType: string; ValueName: ""; ValueData: "Undavi preset group"; Flags: uninsdeletekey
+Root: HKCU; Subkey: "Software\Classes\Undavi.PresetGroup\DefaultIcon"; ValueType: string; ValueName: ""; ValueData: "{app}\bin\undavi.exe,0"
+Root: HKCU; Subkey: "Software\Classes\Undavi.PresetGroup\shell\open\command"; ValueType: string; ValueName: ""; ValueData: """{app}\bin\undavi.exe"" ""%1"""
+Root: HKCU; Subkey: "Software\Classes\.ugp"; ValueType: string; ValueName: ""; ValueData: "Undavi.PresetGroup"; Flags: uninsdeletevalue uninsdeletekeyifempty
+Root: HKCU; Subkey: "Software\Classes\.ugp\OpenWithProgids"; ValueType: string; ValueName: "Undavi.PresetGroup"; ValueData: ""; Flags: uninsdeletevalue uninsdeletekeyifempty
 
 [Run]
 Filename: "{app}\bin\undavi.exe"; Description: "{cm:LaunchProgram,Undavi}"; Flags: nowait postinstall skipifsilent

@@ -383,12 +383,14 @@ fn writable(dir: &Path) -> bool {
     ok
 }
 
-/// Start the installed (new) Undavi. The caller then exits.
+/// Start the installed (new) Undavi. The caller then exits; the new one waits for it
+/// (rather than handing over to it, as another start of Undavi would).
 pub fn relaunch(prefix: &Path) -> Result<(), String> {
     if cfg!(test) {
         return Ok(());
     }
     Command::new(prefix.join("bin").join(system::PROGRAM))
+        .arg(crate::instance::REPLACING)
         .spawn()
         .map(drop)
         .map_err(|e| e.to_string())

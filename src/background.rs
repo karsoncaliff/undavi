@@ -137,6 +137,8 @@ pub struct Background<'a> {
     pub tint: [u8; 3],
     /// The music, for shaders.
     pub audio: shaders::Audio,
+    /// The shader effects over it, in order.
+    pub effects: Vec<crate::effects::Pass>,
 }
 
 fn rgb(c: [u8; 3]) -> [f32; 4] {
@@ -228,6 +230,7 @@ impl Background<'_> {
             shader: self.shader.compiled.clone(),
             audio,
             settings: self.resolved.pack(),
+            effects: self.effects.clone(),
         }
     }
 }
@@ -293,6 +296,7 @@ mod tests {
             ambient: [[0; 3]; 4],
             tint: [0; 3],
             audio: shaders::Audio::default(),
+            effects: Vec::new(),
         };
         let p = bg.primitive(800.0, 600.0);
         assert!(p.blur < 40.0, "Focus loosens the blur on the beat");
@@ -338,6 +342,7 @@ mod tests {
             ambient: [[0; 3]; 4],
             tint: [0; 3],
             audio: shaders::Audio::default(),
+            effects: Vec::new(),
         }
         .primitive(800.0, 600.0);
         assert_eq!(p.scene[4..7], [2.0, 1.0, 0.25]);

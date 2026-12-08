@@ -3,7 +3,7 @@
 
 use super::navigation::page_icon;
 use super::pictures::{DIAGRAM_SIZE, Diagram, Picture};
-use crate::app::settings::{Change, FOUND_LIT, Page, SettingKey, SettingsMessage, row_id};
+use crate::app::settings::{Change, FOUND_LIT, Page, Picking, SettingKey, SettingsMessage, row_id};
 use crate::app::{App, Message, RowFocus};
 use crate::controls::{
     SLIDER_HEIGHT, SwatchFill, range_slider, slider, step_range, swatches, switch,
@@ -345,6 +345,49 @@ impl<'a> Rows<'a> {
         )
     }
 
+    /// Choosing what goes into a new preset, on this page.
+    fn picking(&self) -> Option<&'a Picking> {
+        let picking = self.ctx.app.settings.picking.as_ref()?;
+        (self.quick.is_none() && self.page == Page::Section(picking.section)).then_some(picking)
+    }
+
+    /// While choosing what goes into a new preset: the checkbox of the row's setting,
+    /// if a preset can hold it.
+    fn pick_box(&self, key: Option<&SettingKey>) -> Option<Element<'a, Message>> {
+        let picking = self.picking()?;
+        let parts: Vec<_> = (key?.parts().into_iter())
+            .filter(|p| picking.all.contains(p))
+            .collect();
+        if parts.is_empty() {
+            return None;
+        }
+        let on = picking.has(&parts);
+        let accent = self.ctx.accent;
+        let mark: Element<'a, Message> = if on {
+            icon(icons::CHECK, 14.0, on_accent(accent)).into()
+        } else {
+            Space::new().into()
+        };
+        let mark = container(center(mark))
+            .width(18)
+            .height(18)
+            .style(move |_| check_box(on, accent));
+        Some(tip(
+            button(container(mark).center_y(Length::Fill))
+                .width(STAR)
+                .height(UNDO)
+                .padding(Padding::default().left(1))
+                .style(tree_row(None, TEXT))
+                .on_press(SettingsMessage::PickParts(parts).into()),
+            if on {
+                "Leave it out of the preset"
+            } else {
+                "Save it in the preset"
+            },
+            tooltip::Position::Top,
+        ))
+    }
+
     /// The undo (or redo) button of the row's setting, if it has one.
     fn undo(&self, key: SettingKey, change: Option<Change>) -> Option<Element<'a, Message>> {
         let i = self.undoable.get();
@@ -414,26 +457,31 @@ impl<'a> Rows<'a> {
     fn labels(&self, label: String, help: Option<String>) -> Element<'a, Message> {
         let star = self.star.take();
         let key = self.key.take();
+        // While choosing what a new preset holds, the stars are checkboxes.
+        let pick = self.pick_box(key.as_ref().map(|(k, _)| k));
+        let star = star.filter(|_| self.picking().is_none());
         let name = text(label).font(INTER_MEDIUM).size(14).color(TEXT);
         // As tall with the buttons as without, so nothing moves when one appears.
-        let (head, gap): (Element<'a, Message>, f32) = if key.is_some() || star.is_some() {
-            let undo = key.and_then(|(key, change)| self.undo(key, change));
-            let head = row![name]
-                .extend(undo)
-                .spacing(4)
-                .align_y(Alignment::Center);
-            (container(head).center_y(UNDO).into(), 0.0)
-        } else {
-            (name.into(), 2.0)
-        };
+        let (head, gap): (Element<'a, Message>, f32) =
+            if key.is_some() || star.is_some() || pick.is_some() {
+                let undo = key.and_then(|(key, change)| self.undo(key, change));
+                let head = row![name]
+                    .extend(undo)
+                    .spacing(4)
+                    .align_y(Alignment::Center);
+                (container(head).center_y(UNDO).into(), 0.0)
+            } else {
+                (name.into(), 2.0)
+            };
         let mut col = column![head].spacing(gap).width(Length::Fill);
         if let Some(help) = help {
             col = col.push(text(help).size(12).color(TEXT_3));
         }
-        // The star is in front of all of it.
-        match star {
-            Some(id) => row![self.star(id), col].spacing(STAR_GAP).into(),
-            None => col.into(),
+        // The star (or checkbox) is in front of all of it.
+        match (pick, star) {
+            (Some(pick), _) => row![pick, col].spacing(STAR_GAP).into(),
+            (None, Some(id)) => row![self.star(id), col].spacing(STAR_GAP).into(),
+            (None, None) => col.into(),
         }
     }
 
@@ -469,7 +517,7 @@ impl<'a> Rows<'a> {
     }
 
     /// A label (and the control's value) with the control underneath.
-    fn stacked(
+    pub fn stacked(
         &self,
         label: impl Into<String>,
         value: Option<String>,

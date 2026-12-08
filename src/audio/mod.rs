@@ -2,7 +2,8 @@
 //!
 //! A [`Capture`] records a [`Source`] (system audio, an output device or an input)
 //! on cpal's audio thread and hands the samples over through a lock-free ring
-//! buffer. An [`Analyzer`] keeps a history of those samples and turns the latest
+//! buffer. A song from a file is played rather than recorded ([`file`](mod@file)), and what's
+//! played is handed over the same way. An [`Analyzer`] keeps a history of those samples and turns the latest
 //! window into a magnitude spectrum in dBFS, for the mono mix and, on request, for
 //! the left, right or side [`Signal`].
 //!
@@ -38,6 +39,7 @@ use ringbuf::{HeapCons, HeapRb};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+pub mod file;
 #[cfg(target_os = "linux")]
 mod linux;
 #[cfg(target_os = "linux")]
@@ -61,8 +63,8 @@ const LEVEL_WINDOW: usize = 2048;
 #[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Source {
     /// Stable identifier: the `DeviceId` as text for devices, the app key for
-    /// [`SourceKind::App`], empty for [`SourceKind::SystemOutput`] and
-    /// [`SourceKind::Player`].
+    /// [`SourceKind::App`], the path for [`SourceKind::File`], empty for
+    /// [`SourceKind::SystemOutput`] and [`SourceKind::Player`].
     pub id: String,
     /// Name to show, e.g. "System Audio" or the device's description.
     pub label: String,
@@ -85,9 +87,22 @@ pub enum SourceKind {
     Output,
     /// A microphone or other input.
     Input,
+    /// A song from a file, which Undavi plays (see [`file`](mod@file)).
+    File,
 }
 
 impl Source {
+    /// A song from the file at `path`.
+    pub fn file(path: &std::path::Path) -> Self {
+        Self {
+            id: path.to_string_lossy().into_owned(),
+            label: path
+                .file_name()
+                .map_or_else(|| "A song".into(), |n| n.to_string_lossy().into_owned()),
+            kind: SourceKind::File,
+        }
+    }
+
     /// The default entry: what's playing (where the host can capture it), or else
     /// the default input, labeled as such.
     pub fn system(host: &cpal::Host) -> Self {
@@ -339,6 +354,8 @@ enum Backend {
     /// One app, or the player's app.
     #[cfg(any(target_os = "linux", windows))]
     App(apps::AppCapture),
+    /// A song from a file, played.
+    File(file::Player),
 }
 
 /// A running capture stream. Dropping it stops capture.
@@ -363,6 +380,17 @@ impl Capture {
     pub fn start(host: &cpal::Host, source: &Source) -> Result<Self, String> {
         if matches!(source.kind, SourceKind::App | SourceKind::Player) {
             return Self::start_app(source);
+        }
+        if source.kind == SourceKind::File {
+            let dead = Arc::new(AtomicBool::new(false));
+            let path = std::path::Path::new(&source.id);
+            let started = file::Player::start(host, path, dead.clone())?;
+            return Ok(Self {
+                backend: Backend::File(started.player),
+                consumer: started.capture,
+                sample_rate: started.rate,
+                dead,
+            });
         }
         let device = find_device(host, source).ok_or("audio device not found")?;
         let supported = device
@@ -494,9 +522,24 @@ impl Capture {
     /// recorded (0 while it isn't playing); `None` for devices.
     pub fn app_streams(&self) -> Option<usize> {
         match &self.backend {
-            Backend::Device(_) => None,
+            Backend::Device(_) | Backend::File(_) => None,
             #[cfg(any(target_os = "linux", windows))]
             Backend::App(capture) => Some(capture.linked()),
+        }
+    }
+
+    /// Whether going quiet while music plays means it stalled. Only a device's can: an
+    /// app's capture is silent whenever the app is, and a song from a file is played
+    /// here (opening it again would start it over).
+    pub fn can_stall(&self) -> bool {
+        matches!(self.backend, Backend::Device(_))
+    }
+
+    /// For a song from a file, the way to play, pause or seek it, and its details.
+    pub fn file(&self) -> Option<file::Handle> {
+        match &self.backend {
+            Backend::File(player) => Some(player.handle()),
+            _ => None,
         }
     }
 

@@ -13,10 +13,13 @@
 //!    work instantly.
 //! 3. **Composite** (`composite.wgsl`), onto the window: grading, dim, header
 //!    scrim, vignette and grain.
+//! 4. With shader effects, the composite goes into a texture instead, the effects run
+//!    over it, and the result goes onto the window (`effects.rs`).
 //!
 //! The CPU only uploads a cover when it changes; the rest is uniforms.
 
-use crate::shaders::Compiled;
+use crate::effects::{self, Stack};
+use crate::shaders::{self, Compiled};
 use iced::Rectangle;
 use iced::futures::FutureExt;
 use iced::wgpu;
@@ -93,6 +96,8 @@ pub struct Primitive {
     pub audio: [f32; AUDIO_FLOATS],
     /// The shader's `settings` uniform (`shaders::settings::Resolved::pack`).
     pub settings: Vec<u8>,
+    /// The shader effects over it, in order.
+    pub effects: Vec<effects::Pass>,
 }
 
 fn bytes(values: &[f32]) -> Vec<u8> {
@@ -166,7 +171,12 @@ pub struct Pipeline {
     down_pipeline: wgpu::RenderPipeline,
     up_pipeline: wgpu::RenderPipeline,
     composite_pipeline: wgpu::RenderPipeline,
+    /// The same into the effects' texture.
+    composite_into_effects: wgpu::RenderPipeline,
     scene_layout: wgpu::BindGroupLayout,
+    /// What effects bind: the scene's bindings and the texture before them.
+    effect_layout: wgpu::BindGroupLayout,
+    effects: effects::Pipelines,
     passes: Passes,
     /// The picture in each place it's drawn, and whether this frame drew it.
     pictures: HashMap<Place, (Picture, bool)>,
@@ -193,6 +203,8 @@ struct Picture {
     targets: Option<Targets>,
     scene_bind: Option<wgpu::BindGroup>,
     frame: Frame,
+    /// The shader effects over it.
+    effects: Stack,
 }
 
 fn uniform_buffer(device: &wgpu::Device, floats: usize, label: &str) -> wgpu::Buffer {
@@ -280,16 +292,22 @@ impl shader::Pipeline for Pipeline {
             include_str!("../assets/shaders/composite.wgsl"),
         );
 
+        let scene_entries = [
+            layout_entry(0, UNIFORM),
+            layout_entry(1, TEXTURE),
+            layout_entry(2, TEXTURE),
+            layout_entry(3, SAMPLER),
+            layout_entry(4, UNIFORM),
+            layout_entry(5, UNIFORM),
+            layout_entry(shaders::SCENE_IMAGE_BINDING, TEXTURE),
+        ];
         let scene_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("undavi scene"),
-            entries: &[
-                layout_entry(0, UNIFORM),
-                layout_entry(1, TEXTURE),
-                layout_entry(2, TEXTURE),
-                layout_entry(3, SAMPLER),
-                layout_entry(4, UNIFORM),
-                layout_entry(5, UNIFORM),
-            ],
+            entries: &scene_entries[..6],
+        });
+        let effect_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("undavi background effect"),
+            entries: &scene_entries,
         });
         // Blur and composite passes: uniforms, one texture, a sampler.
         let pass_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -371,6 +389,24 @@ impl shader::Pipeline for Pipeline {
                 ("vs", "fs"),
                 format,
             ),
+            composite_into_effects: pipeline(
+                device,
+                "undavi composite",
+                &pass_layout,
+                &composite_module,
+                ("vs", "fs"),
+                effects::FORMAT,
+            ),
+            effects: effects::Pipelines::new(
+                device,
+                &effect_layout,
+                "undavi_vs",
+                "undavi background effect",
+                format,
+                // The composite is already right for the target.
+                false,
+            ),
+            effect_layout,
             scene_layout,
             passes: Passes {
                 layout: pass_layout,
@@ -388,6 +424,7 @@ impl shader::Pipeline for Pipeline {
         self.covers.retain(|_, (_, used)| std::mem::take(used));
         self.scene_pipelines
             .retain(|_, (_, used)| std::mem::take(used));
+        self.effects.trim();
     }
 }
 
@@ -476,6 +513,7 @@ impl Picture {
             targets: None,
             scene_bind: None,
             frame: Frame::default(),
+            effects: Stack::default(),
         }
     }
 
@@ -620,10 +658,11 @@ impl shader::Primitive for Primitive {
                 .and_then(|c| pipeline.covers.get(&c.id))
                 .map_or(&pipeline.blank, |(v, _)| v)
         };
-        let scene_bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("undavi scene"),
-            layout: &pipeline.scene_layout,
-            entries: &[
+        // The scene's bindings, then (for an effect) its settings and the texture it
+        // reads.
+        let bind = |layout, extra: Option<(&wgpu::Buffer, &wgpu::TextureView)>| {
+            let settings = extra.map_or(&picture.settings_uniforms, |(s, _)| s);
+            let mut entries = vec![
                 wgpu::BindGroupEntry {
                     binding: 0,
                     resource: picture.scene_uniforms.as_entire_binding(),
@@ -646,10 +685,31 @@ impl shader::Primitive for Primitive {
                 },
                 wgpu::BindGroupEntry {
                     binding: 5,
-                    resource: picture.settings_uniforms.as_entire_binding(),
+                    resource: settings.as_entire_binding(),
                 },
-            ],
-        });
+            ];
+            if let Some((_, image)) = extra {
+                entries.push(wgpu::BindGroupEntry {
+                    binding: shaders::SCENE_IMAGE_BINDING,
+                    resource: wgpu::BindingResource::TextureView(image),
+                });
+            }
+            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("undavi scene"),
+                layout,
+                entries: &entries,
+            })
+        };
+        let scene_bind = bind(&pipeline.scene_layout, None);
+        let on_window = [physical.x, physical.y, physical.width, physical.height];
+        picture.effects.prepare(
+            device,
+            queue,
+            &mut pipeline.effects,
+            &self.effects,
+            on_window,
+            |settings, image| bind(&pipeline.effect_layout, Some((settings, image))),
+        );
         picture.scene_bind = Some(scene_bind);
 
         queue.write_buffer(&picture.scene_uniforms, 0, &bytes(&self.scene));
@@ -675,7 +735,7 @@ impl shader::Primitive for Primitive {
         picture.frame = Frame {
             scene,
             steps,
-            bounds: [physical.x, physical.y, physical.width, physical.height],
+            bounds: on_window,
         };
     }
 
@@ -743,6 +803,18 @@ impl shader::Primitive for Primitive {
             pass(encoder, dst, &pipeline.up_pipeline, &targets.up[j]);
         }
 
+        let source = if steps == 0 {
+            &targets.composite_scene
+        } else {
+            &targets.composite_blurred
+        };
+        // With effects: into their texture, through them, and onto the window.
+        if picture.effects.active() {
+            let first = (&pipeline.composite_into_effects, source);
+            (picture.effects).render(encoder, &pipeline.effects, Some(first), target, clip_bounds);
+            return;
+        }
+
         // Onto the window, inside the widget's bounds.
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("undavi background composite"),
@@ -768,11 +840,6 @@ impl shader::Primitive for Primitive {
             clip_bounds.height,
         );
         pass.set_pipeline(&pipeline.composite_pipeline);
-        let source = if steps == 0 {
-            &targets.composite_scene
-        } else {
-            &targets.composite_blurred
-        };
         pass.set_bind_group(0, source, &[]);
         pass.draw(0..3, 0..1);
     }

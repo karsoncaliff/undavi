@@ -8,6 +8,9 @@
 //! - **Other platforms:** not implemented yet. There is never a track, and the app
 //!   hides the controls that would need one.
 //!
+//! While Undavi plays a song from a file itself ([`Media::set_file`]), that's the track,
+//! and the commands go to it.
+//!
 //! Commands apply *optimistically*: the snapshot shows the new state right away
 //! and keeps showing it until the player confirms it (or a couple of seconds pass),
 //! so the controls don't flicker back while the player catches up.
@@ -285,6 +288,11 @@ fn connect(
 pub struct Media {
     state: Arc<Mutex<Shared>>,
     requests: Option<Sender<Request>>,
+    /// The song from a file that Undavi plays, if it does.
+    file: Option<crate::audio::file::Handle>,
+    /// The volume songs from files play at: the last one's, so a new song doesn't start
+    /// louder (or quieter).
+    file_volume: f64,
 }
 
 impl Media {
@@ -292,7 +300,21 @@ impl Media {
     pub fn start() -> Self {
         let state = Arc::new(Mutex::new(Shared::default()));
         let requests = connect(state.clone(), MediaTarget::Any, 0);
-        Self { state, requests }
+        Self {
+            state,
+            requests,
+            file: None,
+            file_volume: 1.0,
+        }
+    }
+
+    /// Show (and control) the song from a file that Undavi plays, rather than a player
+    /// (`None`: players again). It plays at the volume the last one had.
+    pub fn set_file(&mut self, file: Option<crate::audio::file::Handle>) {
+        if let Some(file) = &file {
+            file.command(&Command::SetVolume(self.file_volume));
+        }
+        self.file = file;
     }
 
     /// Connect to the player again and read everything anew, in case the connection is
@@ -335,11 +357,21 @@ impl Media {
     /// The latest snapshot, or `None` when no player is running (or on platforms
     /// without a media backend).
     pub fn get_track(&self) -> Option<Track> {
+        if let Some(file) = &self.file {
+            return Some(file.track(Instant::now()));
+        }
         self.state.lock().ok().and_then(|s| s.track.clone())
     }
 
     /// Send `command` to the player. Does nothing without one.
-    pub fn send(&self, command: Command) {
+    pub fn send(&mut self, command: Command) {
+        if let Some(file) = &self.file {
+            if let Command::SetVolume(v) = command {
+                self.file_volume = v.clamp(0.0, 1.0);
+            }
+            file.command(&command);
+            return;
+        }
         // Update local state optimistically so the UI responds immediately.
         if let Ok(mut shared) = self.state.lock() {
             shared.optimistic(&command, Instant::now());

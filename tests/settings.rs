@@ -22,6 +22,12 @@ fn value<'a>(
     values.get(shader)?.get(id)
 }
 
+/// What a preset of every setting holds, as its section's settings.
+fn held<T: serde::de::DeserializeOwned>(preset: &Preset) -> T {
+    assert!(preset.complete, "{} holds every setting", preset.name);
+    serde_json::from_value(serde_json::Value::Object(preset.settings.clone())).unwrap()
+}
+
 /// The names of a section's presets.
 fn names<T>(section: &Section<T>) -> String {
     let names: Vec<&str> = section.presets.iter().map(|p| p.name.as_str()).collect();
@@ -53,28 +59,28 @@ fn appearance_splits_into_sections() {
     assert_eq!(sections.lyrics.size, 120);
     // Every preset keeps its background together with its effects; what's only the
     // default isn't kept elsewhere.
-    let backgrounds: Vec<(&str, &str, u8)> = sections
+    let backgrounds: Vec<(&str, String, u8)> = sections
         .background
         .presets
         .iter()
         .map(|p| {
-            (
-                p.name.as_str(),
-                p.settings.shader.as_str(),
-                p.settings.dim_pct,
-            )
+            let b: BackgroundSettings = held(p);
+            (p.name.as_str(), b.shader, b.dim_pct)
         })
         .collect();
     assert_eq!(
         backgrounds,
         [
-            ("Night", "ambient", 80),
-            ("Night copy", "album-art", 80),
-            ("Day", "album-art", 10),
+            ("Night", "ambient".into(), 80),
+            ("Night copy", "album-art".into(), 80),
+            ("Day", "album-art".into(), 10),
         ]
     );
     assert_eq!(names(&sections.lyrics), "Day");
-    assert_eq!(sections.lyrics.presets[0].settings.size, 150);
+    assert_eq!(
+        held::<LyricsSettings>(&sections.lyrics.presets[0]).size,
+        150
+    );
     assert_eq!(names(&sections.general), "");
     let saved = serde_json::to_string(&s).unwrap();
     for gone in ["appearance", "interface", "tuning_presets"] {
@@ -133,7 +139,7 @@ fn panels_become_sections() {
     // Presets split the same way.
     assert_eq!(names(&sections.sound), "Quiet");
     assert_eq!(names(&sections.visualizer), "Night,Plain");
-    let night = &sections.visualizer.presets[0].settings;
+    let night: VisualSettings = held(&sections.visualizer.presets[0]);
     assert_eq!(value(&night.values, "bars", "bar_count"), Some(&20.into()));
     assert!(
         !night.values.contains_key("wave"),
@@ -142,19 +148,20 @@ fn panels_become_sections() {
     // Colors: Night's palette with the current accent, and Movie's accent with the
     // current palette. Plain had the default colors.
     assert_eq!(names(&sections.colors), "Night,Movie");
-    let colors = &sections.colors.presets;
-    assert_eq!(colors[0].settings.palette, Palette::Aurora);
-    assert_eq!(colors[0].settings.accent, Accent::Mint);
-    assert_eq!(colors[1].settings.palette, Palette::Ember);
-    assert_eq!(colors[1].settings.accent, Accent::Rose);
+    let colors: Vec<ColorSettings> = sections.colors.presets.iter().map(held).collect();
+    assert_eq!(colors[0].palette, Palette::Aurora);
+    assert_eq!(colors[0].accent, Accent::Mint);
+    assert_eq!(colors[1].palette, Palette::Ember);
+    assert_eq!(colors[1].accent, Accent::Rose);
     // Backgrounds: Calm's with the current effects, and Movie's effects with the
     // current background.
     assert_eq!(names(&sections.background), "Calm,Movie");
-    let backgrounds = &sections.background.presets;
-    assert_eq!(backgrounds[0].settings.shader, "solid");
-    assert_eq!(backgrounds[0].settings.dim_pct, 70);
-    assert_eq!(backgrounds[1].settings.shader, "ambient");
-    assert_eq!(backgrounds[1].settings.dim_pct, 85);
+    let backgrounds: Vec<BackgroundSettings> =
+        sections.background.presets.iter().map(held).collect();
+    assert_eq!(backgrounds[0].shader, "solid");
+    assert_eq!(backgrounds[0].dim_pct, 70);
+    assert_eq!(backgrounds[1].shader, "ambient");
+    assert_eq!(backgrounds[1].dim_pct, 85);
     assert_eq!(
         names(&sections.now_playing),
         "Movie",
@@ -317,7 +324,8 @@ fn old_presets_move_their_tuning_out() {
         "Night,Party",
         "identical tunings are kept once"
     );
-    assert_eq!(s.sections.sound.presets[1].settings.sensitivity, 40);
+    let party: TuningSettings = held(&s.sections.sound.presets[1]);
+    assert_eq!(party.sensitivity, 40);
     // Their looks were all the same one.
     assert_eq!(names(&s.sections.visualizer), "Night");
     // Saved files no longer carry the old field.
@@ -416,7 +424,7 @@ fn old_visual_settings_move_to_the_shaders() {
         assert_eq!(value(v, shader, "mirror"), Some(&"Both".into()), "{shader}");
     }
     // Presets come along too.
-    let club = &visualizer.presets[0].settings;
+    let club: VisualSettings = held(&visualizer.presets[0]);
     assert_eq!(club.shader, "bars");
     assert_eq!(value(&club.values, "bars", "corners"), Some(&"Pill".into()));
     assert_eq!(value(&club.values, "bars", "segments"), Some(&true.into()));
@@ -449,13 +457,58 @@ fn the_picked_source_is_remembered() {
 }
 
 #[test]
+fn presets_are_named_rather_than_numbered() {
+    // A version 4 file: the preset in use and those in groups by their place.
+    let s = load_json(
+        r#"{"version": 4, "sections": {
+            "sound": {"presets": [{"name": "Quiet", "settings": {"sensitivity": 90}},
+                {"name": "Loud", "settings": {"sensitivity": 10}}], "selected": {"yours": 1}},
+            "groups": [{"name": "Night", "presets": {
+                "sound": {"yours": 0}, "colors": {"built_in": "Ember"}}}]}}"#,
+    );
+    assert_eq!(names(&s.sections.sound), "Quiet,Loud");
+    assert_eq!(s.sections.sound.selected, Some(PresetId::Yours(1)));
+    let night = &s.sections.groups[0];
+    assert_eq!(night.presets[&SectionId::Sound].preset, PresetId::Yours(0));
+    // Saved, by name (and without a presets folder, kept in the settings file).
+    let json = serde_json::to_value(&s).unwrap();
+    assert_eq!(
+        json["sections"]["sound"]["selected"],
+        serde_json::json!({"yours": "Loud"})
+    );
+    assert_eq!(load_json(&json.to_string()).sections, s.sections);
+}
+
+#[test]
+fn presets_with_the_same_name_keep_what_points_to_them() {
+    // Before version 5, two presets could have the same name: the second one, in use
+    // and in a group, stays the one they point to.
+    let s = load_json(
+        r#"{"version": 4, "sections": {
+            "sound": {"presets": [{"name": "Chill", "settings": {"sensitivity": 90}},
+                {"name": "Chill", "settings": {"sensitivity": 10}}], "selected": {"yours": 1}},
+            "groups": [{"name": "Night", "presets": {"sound": {"yours": 1}}}]}}"#,
+    );
+    assert_eq!(names(&s.sections.sound), "Chill,Chill 2");
+    assert_eq!(s.sections.sound.selected, Some(PresetId::Yours(1)));
+    let night = &s.sections.groups[0];
+    assert_eq!(night.presets[&SectionId::Sound].preset, PresetId::Yours(1));
+}
+
+#[test]
 fn preset_groups_are_saved_and_lose_what_is_gone() {
+    let as_is = |_: &str, v: &ShaderValues| v.clone();
     let mut s = Stored::default();
     s.sections.colors.save_new();
-    s.sections.new_group(&[SectionId::Colors, SectionId::Sound]);
+    s.sections.sound.sensitivity = 10;
+    s.sections
+        .new_group(&[SectionId::Colors, SectionId::Sound], &as_is);
+    // (Without the presets folder, they're kept in the settings file, by name.)
     let json = serde_json::to_string(&s).unwrap();
     assert!(
-        json.contains(r#""presets":{"sound":{"built_in":"Balanced"},"colors":{"yours":0}}"#),
+        json.contains(
+            r#""presets":{"sound":{"built_in":"Balanced","changes":{"sensitivity":10}},"colors":{"yours":"Preset 1"}}"#
+        ),
         "{json}"
     );
     assert_eq!(load_json(&json).sections.groups, s.sections.groups);

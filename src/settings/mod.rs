@@ -39,20 +39,25 @@
 //! ```
 
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 mod controls;
+pub mod folder;
 mod presets;
+pub mod share;
 mod versions;
 
 pub use controls::{
     Action, ActionGroup, BarsScroll, Combo, ControlSettings, DoubleClick, MAX_KEYS, Shortcuts,
 };
 pub use presets::{
-    BuiltIn, Fill, Preset, PresetGroup, PresetId, Section, SectionId, SectionPresets,
-    SectionSettings, Sections,
+    BuiltIn, Fill, Found, GroupEntry, GroupPreset, Part, Partial, Preset, PresetGroup, PresetId,
+    PresetName, Section, SectionId, SectionPresets, SectionSettings, Sections, Song, file_safe,
+    tidy_name,
 };
-pub use versions::{upgrade, upgrade_to_v1, upgrade_to_v2, upgrade_to_v3, upgrade_to_v4};
+pub use versions::{
+    upgrade, upgrade_to_v1, upgrade_to_v2, upgrade_to_v3, upgrade_to_v4, upgrade_to_v5,
+};
 
 /// How the bars react to sound (the Sound section).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -366,15 +371,38 @@ pub const DEFAULT_CUSTOM: [[u8; 3]; 2] = [[0xFF, 0x7A, 0xC6], [0x7A, 0x9D, 0xF8]
 /// `"#rrggbb"`. Anything missing or out of range takes the declared default.
 pub type ShaderValues = std::collections::BTreeMap<String, serde_json::Value>;
 
-/// The visualizer (the Visualizer section): which shader draws it, and each
-/// visualizer's own settings.
+/// A shader effect over the visualizer or the background (their Shader effects):
+/// which one, and whether it's on.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ShaderEffect {
+    /// The name of a file in the `shaders` folder, without `.wgsl`.
+    pub name: String,
+    /// Off keeps it in the list, in its place and with its settings, without drawing
+    /// it.
+    pub on: bool,
+}
+
+impl Default for ShaderEffect {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            on: true,
+        }
+    }
+}
+
+/// The visualizer (the Visualizer section): which shader draws it, the effects over
+/// it, and each one's own settings.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct VisualSettings {
     /// The visualizer: `"bars"`, `"radial"` or `"wave"` (built in), or the name
     /// of a file in the `shaders` folder next to the settings file, without `.wgsl`.
     pub shader: String,
-    /// Each visualizer's settings, by shader name.
+    /// Shader effects over it, applied in this order.
+    pub effects: Vec<ShaderEffect>,
+    /// Each visualizer's and effect's settings, by shader name.
     pub values: std::collections::BTreeMap<String, ShaderValues>,
 }
 
@@ -480,6 +508,7 @@ impl Default for VisualSettings {
     fn default() -> Self {
         Self {
             shader: "bars".into(),
+            effects: Vec::new(),
             values: Default::default(),
         }
     }
@@ -604,7 +633,9 @@ pub struct BackgroundSettings {
     /// `"solid"`, `"album-art"` or `"ambient"` (built in), or the name of a file
     /// in the `shaders` folder, without `.wgsl`.
     pub shader: String,
-    /// Each background's settings, by shader name.
+    /// Shader effects over it (after the Effects), applied in this order.
+    pub effects: Vec<ShaderEffect>,
+    /// Each background's and effect's settings, by shader name.
     pub values: std::collections::BTreeMap<String, ShaderValues>,
     /// Darkening, 0..=90 % (every background but Solid).
     pub dim_pct: u8,
@@ -626,6 +657,7 @@ impl Default for BackgroundSettings {
     fn default() -> Self {
         Self {
             shader: "album-art".into(),
+            effects: Vec::new(),
             values: Default::default(),
             dim_pct: 55,
             saturation: 100,
@@ -971,7 +1003,9 @@ pub fn format_db(db: i8) -> String {
 ///   own settings (`background`, `interface`) and presets; see [`upgrade_to_v3`].
 /// - 4: one `sections` object, with each section's settings, presets and the
 ///   preset in use together; see [`upgrade_to_v4`].
-pub const CONFIG_VERSION: u32 = 4;
+/// - 5: each preset and group is a file in the presets folder ([`folder`]), and the
+///   settings file names them; see [`upgrade_to_v5`].
+pub const CONFIG_VERSION: u32 = 5;
 
 /// Everything in the settings file: the current settings and every preset.
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1057,7 +1091,7 @@ impl Default for Stored {
 
 /// `settings.json` in the platform's config folder: `$XDG_CONFIG_HOME` or
 /// `~/.config` on Linux, `%APPDATA%` on Windows, `~/Library/Application Support`
-/// on macOS. Presets live in the same file.
+/// on macOS. Presets are in the `presets` folder next to it ([`folder`]).
 pub fn config_path() -> Option<PathBuf> {
     dirs::config_dir().map(|d| d.join("undavi").join("settings.json"))
 }
@@ -1073,6 +1107,8 @@ fn legacy_config_path() -> Option<PathBuf> {
 /// [`upgrade`].)
 pub fn migrate(mut s: Stored) -> Stored {
     s.version = CONFIG_VERSION;
+    // (Presets the settings file names but no file has are gone.)
+    s.sections.take_files(Vec::new());
     s.sections = s.sections.clamped();
     s
 }
@@ -1095,13 +1131,25 @@ fn keep_copy(path: &std::path::Path, suffix: &str) {
     }
 }
 
-/// Read the settings file, or the defaults if there is none.
+/// Read the settings file, or the defaults if there is none, and the presets folder.
 ///
 /// Never fails: an unreadable file is set aside (as `settings.json.unreadable`)
 /// and the defaults are used; a file from a newer Undavi is read as far as
 /// possible and also kept a copy of, since the next save drops what this version
-/// doesn't know. Settings saved by Muvijo (the old name) are picked up once.
+/// doesn't know. Settings saved by Muvijo (the old name) are picked up once. In this
+/// crate's own unit tests, the presets folder isn't read.
 pub fn load() -> Stored {
+    let mut s = load_file();
+    if !cfg!(test)
+        && let Some(dir) = folder::dir()
+    {
+        s.sections.take_files(folder::read(&dir));
+    }
+    migrate(s)
+}
+
+/// The settings file alone, as it is (not yet migrated).
+fn load_file() -> Stored {
     let Some(path) = config_path() else {
         return Stored::default();
     };
@@ -1121,7 +1169,7 @@ pub fn load() -> Stored {
                 // original, since saving drops anything this version doesn't know.
                 keep_copy(&path, &format!("v{}", s.version));
             }
-            migrate(s)
+            s
         }
         Err(e) => {
             eprintln!(
@@ -1144,17 +1192,25 @@ pub fn save(stored: &Stored) {
         return;
     }
     let Some(path) = config_path() else { return };
-    if let Some(dir) = path.parent() {
-        let _ = std::fs::create_dir_all(dir);
-    }
     match serde_json::to_string_pretty(stored) {
         Ok(json) => {
-            // Write to a temp file first so a crash mid-write can't corrupt settings.
-            let tmp = path.with_extension("json.tmp");
-            if std::fs::write(&tmp, json).is_ok() {
-                let _ = std::fs::rename(&tmp, &path);
+            if let Err(e) = write_atomic(&path, json.as_bytes()) {
+                eprintln!("undavi: couldn't save the settings: {e}");
             }
         }
         Err(e) => eprintln!("undavi: could not serialize settings: {e}"),
     }
+}
+
+/// Write `bytes` to `path` (making its folder), atomically: into a file next to it
+/// first, then renamed, so a crash halfway can't leave half a file.
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".tmp");
+    let tmp = PathBuf::from(tmp);
+    std::fs::write(&tmp, bytes)?;
+    std::fs::rename(&tmp, path)
 }

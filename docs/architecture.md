@@ -13,9 +13,12 @@ an API; the **app modules** are internal and may change freely.
 
 | Module | Responsibility |
 |---|---|
-| `audio` | Lists sources, captures one (`Capture`), and turns samples into spectra (`Analyzer`). |
+| `audio` | Lists sources, captures one (`Capture`), and turns samples into spectra (`Analyzer`). `audio::file` plays a song from a file instead, and hands over what it plays the same way. |
+| `dialog` | The system's Open dialog, to pick a song: Windows' own, or the desktop portal's file chooser on Linux. |
 | `spectrum` | Noise gate (`Gate`), bar heights (`Processor`) and beat detection (`BeatGlow`). Pure math. |
 | `settings` | The settings model, sections and their presets (`presets`), the keyboard shortcuts (`controls`), the settings file, and upgrades of older ones (`versions`). |
+| `settings::folder` | The presets folder: each preset (`.usp`) and group (`.ugp`) in a file of its own, written when it changes, and read again when a file is added, changed or deleted by hand. |
+| `settings::share` | Sharing presets: a preset (`.usp`) or group (`.ugp`) dropped on the window, or put in the folder with what it brought, goes into the presets folder, and the shaders that came with it into the shaders folder; Export puts one of the user's presets in a `.usp`, or a group in a `.ugp` with the user's presets in it, each with the user's shaders it names. |
 | `lyrics` | LRC and Lyricsfile parsing, timing helpers, and the LRCLIB lookup thread. |
 | `media` | Now-playing info and transport commands (MPRIS on Linux, the system's media controls on Windows). |
 
@@ -23,7 +26,7 @@ an API; the **app modules** are internal and may change freely.
 
 | Module | Responsibility |
 |---|---|
-| `app` | `App`: all state, `Message`, the update loop and the per-frame `tick`. `app::settings` is the settings window's state and what its controls do, undo and search included. |
+| `app` | `App`: all state, `Message`, the update loop and the per-frame `tick`. `app::settings` is the settings window's state and what its controls do, undo and search included; `app::songs` switches to the presets for the song playing and back. |
 | `view` | Builds the widget tree every frame: header, stage, About panel, picker, update pop-up. `view::playback` is the playback bar in each of its styles, `view::quick` the quick settings, and `view::scaled` draws widgets at another size (the preview). |
 | `view::settings` | The settings window: the tree (`navigation`), each section's rows (`sections`, `rows`, `pictures`, and `monitor` for the signal monitor), the preset menu and the Presets page (`presets`) and the live preview (`preview`). |
 | `layout` | Decides what fits at the current window size (floating panel, compact header, the settings window's columns). |
@@ -34,6 +37,7 @@ an API; the **app modules** are internal and may change freely.
 | `background` | The background's uniforms each frame (covers and their cross-fade, pulse, effects), and the settings it reads from the shader (`BgEngine`: blur, speed, pulse, `@no-dim`). |
 | `shaders` | Every visualizer and background shader: the built-ins (`assets/shaders/visualizers/`, `assets/shaders/backgrounds/`) and the shaders folder; composes them with their prelude, checks them (naga), reloads files, and the audio they see. |
 | `shaders::settings` | The `// @setting` declarations: parsing them, resolving saved values against them, conditions, and packing them into the shader's `settings` uniform. |
+| `effects` | Shader effects on the GPU: they run one after another over what the visualizer or the background drew, each reading the last result from a texture, and the result goes onto the window. Nothing runs without effects. |
 | `backdrop` | The GPU background: a wgpu pipeline that runs the background's shader (`assets/shaders/scene.wgsl` plus Solid, Album art, Ambient or a custom one), then a dual Kawase blur, grading, dim, vignette and grain. |
 | `art` | Downloads and decodes album art and picks colors from it, on its own thread. |
 | `controls` | Custom canvas controls: sliders, range sliders, switches, swatches. |
@@ -42,7 +46,10 @@ an API; the **app modules** are internal and may change freely.
 | `monitor` | The signal monitor (in Sound): a few seconds of history, stats, tuning tips and its graphs. |
 | `theme` | Colors, fonts and shared widget styles. |
 | `icons` | The icon set: Material Symbols, from `assets/icons/ui/`. |
-| `about` | The About panel's content: version, credits, licenses, the User-Agent. |
+| `instance` | One Undavi at a time: the first one listens (a named pipe, or a socket), and another start hands it the files it was opened with and quits; the first comes to the front. |
+| `about` | The About panel's content: version, credits, licenses, the User-Agent; opening links and folders, and showing a file in the file manager. |
+| `folders` | The files in the folders the user keeps shaders and presets in, and in the folders in those (up to 8 deep). |
+| `zip` | Reading the files in a zip (stored or deflated) and writing one, with `flate2`: a group's `.ugp` file is one. |
 | `update` | Looks for a newer GitHub release and installs it. |
 
 ## Threads
@@ -57,7 +64,10 @@ an API; the **app modules** are internal and may change freely.
 | `undavi-app-capture` | `audio::linux`, `audio::windows` | Records an app source. Linux: a PipeWire loop with our capture stream, and links to the app's streams as they appear. Windows: a loopback for each of the app's processes that plays sound. |
 | `undavi-pw-list` (Linux), `undavi-app-list` (Windows) | `audio::linux`, `audio::windows` | Lists the playing apps for the source menu (short-lived, at most 500 ms). |
 | `undavi-motion` | `platform` | Asks the desktop for its reduced-motion setting when the settings window opens (short-lived, at most a second). |
-| `undavi-open` | `about` | Windows: opens a link or folder (short-lived). |
+| `undavi-instance` | `instance` | Waits for other starts of Undavi and passes on what they ask for (the whole run). |
+| `undavi-open` | `about` | Windows: opens a link or folder. Anywhere: waits for the file manager it asked to show an exported preset, so it doesn't linger (short-lived). |
+| `undavi-file` | `audio::file` | Decodes the song from a file that's playing, a little ahead of the output (as long as it plays). |
+| `undavi-dialog` | `dialog` | Shows the Open dialog and waits for the user (short-lived). |
 | `undavi-update` | `app` | Checks for a new release at startup, and downloads and installs one (short-lived; reports back through an iced `Task`). |
 
 The worker threads share a small `Mutex`-guarded snapshot with the UI. The UI
@@ -105,7 +115,8 @@ See [Audio pipeline](audio-pipeline.md) for steps 2 to 4 in detail.
 | Track info and controls | MPRIS | The system's media controls (`Windows.Media.Control`) | Not yet |
 | The player's volume | MPRIS | The app's volume in the volume mixer | Not yet |
 | Album art | From the address the player gives | From the player itself | Not yet |
-| `.lrc` files next to the song | Yes | No: players don't say which file it is | Not yet |
+| `.lrc` files next to the song | Yes | For a song Undavi plays: players don't say which file it is | Not yet |
+| Songs from files | Yes (the desktop portal's file chooser) | Yes | Not yet |
 | Always on top | X11 only (Wayland has no way to ask) | Yes | Yes |
 | Reduced motion | The desktop portal | "Animation effects" in the accessibility settings | Not yet |
 | Graphics | Vulkan, or OpenGL | DirectX 12 where the GPU has it (Vulkan made full screen glitch on NVIDIA), or else Vulkan or OpenGL | Metal |
@@ -127,3 +138,11 @@ that wouldn't do anything. What's specific to a system is in a module of that na
 
 `vendor/iced_wgpu/PATCHED.md` has the details. Drop the copy once upstream iced
 has both fixes.
+
+## The patched symphonia-format-riff
+
+`vendor/symphonia-format-riff` is a copy of symphonia-format-riff 0.6.1 (Symphonia's
+WAV reader, MPL-2.0), used through `[patch.crates-io]`: it read a WAV file's tags (its
+`LIST`/`INFO` chunks) and then dropped them, so a WAV song showed its file's name.
+`vendor/symphonia-format-riff/PATCHED.md` has the details. Drop the copy once a Symphonia
+release keeps them.

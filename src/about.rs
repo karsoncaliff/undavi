@@ -2,6 +2,7 @@
 
 use iced::widget::image::Handle;
 use iced::widget::svg;
+use std::path::Path;
 use std::sync::LazyLock;
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -158,6 +159,48 @@ pub fn open_url(url: &str) {
     if let Err(e) = open(url) {
         eprintln!("undavi: couldn't open {url}: {e}");
     }
+}
+
+/// Show `file` in the file manager, picked out in its folder (on Linux, the folder),
+/// without waiting for it.
+pub fn show_file(file: &Path) {
+    // Tests drive the real app; never let them open a window.
+    if cfg!(test) {
+        return;
+    }
+    let shown = show(file).and_then(|mut child| {
+        // Reap it when it exits so it doesn't linger as a zombie.
+        std::thread::Builder::new()
+            .name("undavi-open".into())
+            .spawn(move || child.wait())
+            .map(drop)
+    });
+    if let Err(e) = shown {
+        eprintln!("undavi: couldn't show {}: {e}", file.display());
+    }
+}
+
+#[cfg(windows)]
+fn show(file: &Path) -> std::io::Result<std::process::Child> {
+    use std::os::windows::process::CommandExt;
+    // Explorer reads `/select,` and the path as one, quoted its own way.
+    std::process::Command::new("explorer")
+        .raw_arg(format!("/select,\"{}\"", file.display()))
+        .spawn()
+}
+
+#[cfg(target_os = "macos")]
+fn show(file: &Path) -> std::io::Result<std::process::Child> {
+    std::process::Command::new("open")
+        .arg("-R")
+        .arg(file)
+        .spawn()
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+fn show(file: &Path) -> std::io::Result<std::process::Child> {
+    let folder = file.parent().unwrap_or(file);
+    std::process::Command::new("xdg-open").arg(folder).spawn()
 }
 
 #[cfg(not(windows))]

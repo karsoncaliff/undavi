@@ -70,15 +70,13 @@ impl App {
                 (view.unwrap_or_else(empty), caption)
             }
             None => {
-                let shape = self.settings.shape;
-                let view = scaled(self.still_screen(shape.size()), Fit::Whole(shape.size())).frame(
-                    ScaledFrame {
-                        radius: 10.0,
-                        corners: SIDE,
-                        outline: OUTLINE,
-                    },
-                );
-                (view.into(), shape.caption().into())
+                let size = self.settings.shape.size(self.window_size);
+                let view = scaled(self.still_screen(size), Fit::Whole(size)).frame(ScaledFrame {
+                    radius: 10.0,
+                    corners: SIDE,
+                    outline: OUTLINE,
+                });
+                (view.into(), self.settings.shape.caption().into())
             }
         };
         let view = container(view).width(Length::Fill).height(Length::Fill);
@@ -95,7 +93,7 @@ impl App {
     /// The part of the screen a section affects, filling the preview, and what to
     /// say under it. Nothing to show: why.
     fn preview_part(&self, part: Part) -> (Option<Element<'_, Message>>, String) {
-        let layout = self.preview_screen(Shape::Window.size()).layout;
+        let layout = self.preview_screen(self.window_size).layout;
         match part {
             Part::Visualizer => {
                 let caption = match self.audio_outage() {

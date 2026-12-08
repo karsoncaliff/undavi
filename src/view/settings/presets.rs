@@ -5,13 +5,13 @@ use super::navigation::section_icon;
 use super::rows::{Group, Rows};
 use super::sections::Outline;
 use crate::app::settings::{
-    Editing, MENU_SCROLL, PRESET_NAME_INPUT, SettingsMessage, preset_index,
+    Editing, MENU_SCROLL, PRESET_NAME_INPUT, SettingsMessage, filler, preset_index,
 };
 use crate::app::{App, Message};
 use crate::focus::{FocusId, Scope};
 use crate::icons::{self, icon};
 use crate::layout::SettingsLayout;
-use crate::settings::{PresetGroup, PresetId, SectionId};
+use crate::settings::{GroupPreset, PresetGroup, PresetId, SectionId, Song};
 use crate::theme::*;
 use crate::view::{Ctx, ellipsize, tip};
 use iced::widget::text::Wrapping;
@@ -133,13 +133,25 @@ impl App {
             };
             (b, ROW)
         };
+        // Saving only some of the settings.
+        let pick = || {
+            action(
+                "pick-preset",
+                "Choose what to save\u{2026}",
+                SettingsMessage::Pick,
+                Weight::Text,
+            )
+        };
         match (&selected, edited) {
-            (_, false) => items.push(action(
-                "save-new-preset",
-                "Save current as new preset",
-                SettingsMessage::SaveNewPreset,
-                Weight::Filled,
-            )),
+            (_, false) => {
+                items.push(action(
+                    "save-new-preset",
+                    "Save current as new preset",
+                    SettingsMessage::SaveNewPreset,
+                    Weight::Filled,
+                ));
+                items.push(pick());
+            }
             (PresetId::Yours(i), true) => {
                 let name = yours.get(*i).copied().unwrap_or_default();
                 items.push((note(format!("You changed {}.", ellipsize(name, 28))), 20.0));
@@ -155,6 +167,7 @@ impl App {
                     SettingsMessage::SaveNewPreset,
                     Weight::Filled,
                 ));
+                items.push(pick());
                 items.push(action(
                     "discard-preset",
                     "Discard changes",
@@ -175,6 +188,7 @@ impl App {
                     SettingsMessage::SaveNewPreset,
                     Weight::Main,
                 ));
+                items.push(pick());
                 items.push(action(
                     "discard-preset",
                     "Discard changes",
@@ -244,8 +258,8 @@ impl App {
         row![load, pencil(ctx, edit, what)].spacing(2).into()
     }
 
-    /// A preset (or group) being renamed, with the buttons to move or delete it, and
-    /// `more` between.
+    /// A preset (or group) being renamed, with `more`, the songs it's for, and the
+    /// buttons to export, move or delete it.
     fn editor<'a>(
         &'a self,
         ctx: &Ctx<'a>,
@@ -308,8 +322,35 @@ impl App {
             .padding(0)
             .style(ringed(done_focused, raised_button(LINE)))
             .on_press(done_msg);
+        // Exporting: a file of it to send (a group's with the presets of yours in it).
+        let export_msg = Message::from(SettingsMessage::Export(what));
+        let export_focused = ctx.focus(
+            FocusId::Indexed("preset-export", i),
+            Some(export_msg.clone()),
+            None,
+        );
+        let export_label = match what {
+            Editing::Preset(..) => "Export to share",
+            Editing::Group(_) => "Export to share, with its presets",
+        };
+        let export = button(center(text(export_label).font(INTER_MEDIUM).size(14)))
+            .width(Length::Fill)
+            .height(ROW)
+            .padding(0)
+            .style(ringed(export_focused, text_button))
+            .on_press(export_msg);
+        let exported = (self.settings.exported.as_ref())
+            .filter(|(of, _)| *of == what)
+            .map(|(_, note)| {
+                container(text(note.clone()).size(13).color(TEXT_2))
+                    .padding([0, 10])
+                    .into()
+            });
         column![name]
             .extend(more)
+            .push(self.songs_editor(ctx, what))
+            .push(export)
+            .extend(exported)
             .push(
                 row![up, down, delete, done]
                     .spacing(6)
@@ -317,6 +358,46 @@ impl App {
             )
             .spacing(6)
             .into()
+    }
+
+    /// The songs a preset (or group) is for, each with a button to take it off, and one
+    /// to add the song playing.
+    fn songs_editor<'a>(&'a self, ctx: &Ctx<'a>, what: Editing) -> Element<'a, Message> {
+        let songs = self.songs_of(what);
+        let listed = songs.iter().enumerate().map(|(k, song)| {
+            let names = column![
+                text(ellipsize(&song.title, 36))
+                    .size(14)
+                    .wrapping(Wrapping::None),
+                text(ellipsize(&song_details(song), 44))
+                    .size(12)
+                    .color(TEXT_3)
+                    .wrapping(Wrapping::None),
+            ]
+            .spacing(2);
+            let remove = ctx.icon_button(
+                FocusId::Indexed("preset-song", k),
+                icons::CLOSE,
+                "Not for this song",
+                Some(SettingsMessage::RemoveSong(what, k).into()),
+            );
+            row![
+                container(names).width(Length::Fill).padding([0, 10]),
+                remove
+            ]
+            .align_y(Alignment::Center)
+            .into()
+        });
+        let playing = (self.playing_song()).filter(|now| !songs.iter().any(|s| s.is_song(now)));
+        let add = playing.map(|now| {
+            ctx.text_button(
+                FocusId::Named("preset-song-add"),
+                format!("Use for \u{201c}{}\u{201d}", ellipsize(&now.title, 28)),
+                SettingsMessage::AddSong(what).into(),
+                Length::Fill,
+            )
+        });
+        column![].extend(listed).extend(add).spacing(2).into()
     }
 
     // -----------------------------------------------------------------------
@@ -337,6 +418,7 @@ impl App {
             }
             section
         }));
+        out.push(Outline::new(SHARING, &[FOLDER_ROW]));
         out
     }
 
@@ -377,7 +459,31 @@ impl App {
             }
             out.push(group);
         }
+        out.push(self.sharing(rows));
         out
+    }
+
+    /// The presets folder, and what a file dropped on the window brought.
+    fn sharing<'a>(&'a self, rows: &Rows<'a>) -> Group<'a> {
+        let add = if self.platform.drops {
+            "open one, or drop it on Undavi, to add it"
+        } else {
+            "open one, or put it in the folder, to add it"
+        };
+        let group = rows.group(SHARING).push(rows.action(
+            "preset-folder",
+            FOLDER_ROW,
+            &format!(
+                "Each preset (.usp) and preset group (.ugp) is a file in it. To share one, \
+                 export it with its pencil; {add}"
+            ),
+            "Open folder".into(),
+            Message::OpenPresetFolder,
+        ));
+        match &self.settings.note {
+            Some(note) => group.push(rows.plain(text(note.as_str()).size(14).color(TEXT_2))),
+            None => group,
+        }
     }
 
     /// A preset in the list, marked as built in, or as changed since it was loaded.
@@ -444,7 +550,8 @@ impl App {
         out.push(rows.action(
             "new-group",
             "New preset group",
-            "Loads a preset in several sections at once. Starts with the ones in use now",
+            "Loads a preset in several sections at once. Starts with the ones in use now, \
+             and what's changed in them",
             "New group".into(),
             SettingsMessage::NewGroup.into(),
         ))
@@ -460,10 +567,9 @@ impl App {
         let ctx = &rows.ctx;
         let msg = Message::from(SettingsMessage::LoadGroup(i));
         let focused = ctx.focus(FocusId::Indexed("group-load", i), Some(msg.clone()), None);
-        let in_use =
-            (self.sections).group_in_use(i, &|shader, saved| self.fill_values(shader, saved));
+        let in_use = (self.sections).group_in_use(i, &filler(&self.shaders));
         let what: Vec<String> = (g.presets.iter())
-            .map(|(id, preset)| format!("{}: {}", id.name(), self.preset_name(*id, preset)))
+            .map(|(id, p)| format!("{}: {}", id.name(), self.grouped_name(*id, p)))
             .collect();
         let what = if what.is_empty() {
             "Nothing in it yet".to_string()
@@ -495,6 +601,16 @@ impl App {
         rows.found(&label, row.into())
     }
 
+    /// A group's preset of a section, and whether the group changes it.
+    fn grouped_name(&self, id: SectionId, p: &GroupPreset) -> String {
+        let name = self.preset_name(id, &p.preset);
+        if p.changes.is_empty() {
+            name
+        } else {
+            format!("{name}, changed")
+        }
+    }
+
     fn preset_name(&self, id: SectionId, preset: &PresetId) -> String {
         match preset {
             PresetId::BuiltIn(name) => name.clone(),
@@ -523,7 +639,7 @@ impl App {
                 None,
             );
             let (name, color) = match chosen {
-                Some(preset) => (ellipsize(&self.preset_name(id, preset), 24), TEXT),
+                Some(p) => (ellipsize(&self.grouped_name(id, p), 24), TEXT),
                 None => ("Left as it is".into(), TEXT_3),
             };
             let arrow = if open {
@@ -552,7 +668,7 @@ impl App {
                     .on_press(msg),
             );
             if open {
-                list = list.push(self.group_options(ctx, i, id, chosen));
+                list = list.push(self.group_options(ctx, i, id, chosen.map(|p| &p.preset)));
             }
         }
         list.into()
@@ -614,6 +730,10 @@ fn note<'a>(s: String) -> Element<'a, Message> {
         .padding([0, 10])
         .into()
 }
+
+/// The last group of the Presets page, and its row.
+const SHARING: &str = "Sharing";
+const FOLDER_ROW: &str = "Preset files";
 
 /// The label of a preset's row, for the search.
 fn row_name(of: &str, name: &str) -> String {
@@ -680,4 +800,13 @@ fn preset_row<'a>(
     .style(ringed(focused, tree_row(current.then_some(LINE), TEXT)))
     .on_press(msg)
     .into()
+}
+
+/// A song's artist and album, the way the songs editor shows them under its title.
+fn song_details(song: &Song) -> String {
+    [song.artist.as_str(), song.album.as_str()]
+        .into_iter()
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join(" \u{00b7} ")
 }

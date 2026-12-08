@@ -369,6 +369,9 @@ impl App {
         if self.update.shown() {
             root = root.push(self.update_dialog());
         }
+        if let Some(notice) = &self.notice {
+            root = root.push(self.notice_dialog(notice));
+        }
         let root = mouse_area(container(root).width(Length::Fill).height(Length::Fill));
         if self.ui_alpha <= 0.0 {
             // Hide the cursor along with the controls.
@@ -432,6 +435,7 @@ impl App {
             ambient: self.ambient_colors(),
             tint: self.target_accent(),
             audio: self.shader_audio,
+            effects: self.effect_passes(true),
         })
         .width(Length::Fill)
         .height(Length::Fill)
@@ -766,6 +770,7 @@ impl App {
             colors: self.ambient_colors(),
             accent: self.target_accent(),
             time: self.cover_time(),
+            effects: self.effect_passes(false),
         })
         .width(Length::Fill)
         .height(Length::Fill)
@@ -854,34 +859,43 @@ impl App {
         let ctx = Ctx::new(self, Scope::Picker);
         let mut list = column![].spacing(2);
         let mut last_heading = None;
+        let heading = |heading: &str| {
+            container(
+                text(tracked(heading))
+                    .font(INTER_SEMIBOLD)
+                    .size(11)
+                    .color(TEXT_3),
+            )
+            .padding(Padding {
+                top: 12.0,
+                right: 12.0,
+                bottom: 6.0,
+                left: 12.0,
+            })
+        };
+        let item = |content: Element<'static, Message>, focused, selected, press| {
+            button(content)
+                .width(Length::Fill)
+                .padding([10, 12])
+                .style(ringed(focused, menu_item(selected)))
+                .on_press(press)
+        };
         for (i, s) in self.sources.iter().enumerate() {
             // "Music player" needs a player connection.
             if s.kind == SourceKind::Player && !self.platform.media {
                 continue;
             }
-            let heading = match s.kind {
+            let title = match s.kind {
                 SourceKind::SystemOutput => None,
                 SourceKind::Player | SourceKind::App => Some("Apps"),
                 SourceKind::Output => Some("Outputs"),
                 SourceKind::Input => Some("Inputs"),
+                SourceKind::File => Some("Files"),
             };
-            if let Some(heading) = heading.filter(|h| last_heading != Some(*h)) {
-                list = list.push(
-                    container(
-                        text(tracked(heading))
-                            .font(INTER_SEMIBOLD)
-                            .size(11)
-                            .color(TEXT_3),
-                    )
-                    .padding(Padding {
-                        top: 12.0,
-                        right: 12.0,
-                        bottom: 6.0,
-                        left: 12.0,
-                    }),
-                );
+            if let Some(title) = title.filter(|h| last_heading != Some(*h)) {
+                list = list.push(heading(title));
             }
-            last_heading = heading.or(last_heading);
+            last_heading = title.or(last_heading);
             let selected = *s == self.source;
             let focused = ctx.focus(
                 FocusId::Indexed("src", i),
@@ -903,13 +917,22 @@ impl App {
             } else {
                 label.into()
             };
-            list = list.push(
-                button(content)
-                    .width(Length::Fill)
-                    .padding([10, 12])
-                    .style(ringed(focused, menu_item(selected)))
-                    .on_press(Message::PickSource(i)),
-            );
+            list = list.push(item(content, focused, selected, Message::PickSource(i)));
+        }
+        // A song from a file: the one playing, and the way to another.
+        if self.platform.files {
+            list = list.push(heading("Files"));
+            if self.source.kind == SourceKind::File {
+                let focused =
+                    ctx.focus(FocusId::Named("src-file"), Some(Message::ClosePicker), None);
+                let label = text(ellipsize(&self.source.label, 32))
+                    .size(14)
+                    .wrapping(Wrapping::None);
+                list = list.push(item(label.into(), focused, true, Message::ClosePicker));
+            }
+            let focused = ctx.focus(FocusId::Named("open-file"), Some(Message::OpenFile), None);
+            let label = text("Open file\u{2026}").size(14).wrapping(Wrapping::None);
+            list = list.push(item(label.into(), focused, false, Message::OpenFile));
         }
         let width = 300f32.min(self.window_size.width - 2.0 * layout.gutter);
         let menu = container(scrollable(list).height(Length::Shrink))
@@ -1182,6 +1205,35 @@ impl App {
             }
         };
 
+        self.dialog_card(title, body, checks.into(), buttons.into())
+    }
+
+    /// A pop-up saying why something didn't happen, with OK to close it.
+    fn notice_dialog<'a>(&'a self, notice: &'a crate::app::Notice) -> Element<'a, Message> {
+        let ctx = Ctx::new(self, Scope::Dialog);
+        let buttons = row![
+            Space::new().width(Length::Fill),
+            ctx.primary_button(
+                FocusId::Named("notice-ok"),
+                "OK".into(),
+                Message::CloseNotice,
+            ),
+        ]
+        .align_y(Alignment::Center);
+        let title = notice.title.clone();
+        let body = notice.body.clone();
+        self.dialog_card(title, body, Space::new().into(), buttons.into())
+    }
+
+    /// A pop-up's card over the dimmed window: its title, what it says, and what's under
+    /// that (checkboxes, then buttons).
+    fn dialog_card<'a>(
+        &self,
+        title: String,
+        body: String,
+        checks: Element<'a, Message>,
+        buttons: Element<'a, Message>,
+    ) -> Element<'a, Message> {
         let width = 440f32.min(self.window_size.width - 2.0 * self.screen().layout.gutter);
         let card = container(
             column![

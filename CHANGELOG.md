@@ -4,6 +4,71 @@ All notable changes to Undavi are listed here. The format follows
 [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versions follow
 [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+## [1.0.0-beta] - 2026-12-07
+
+### Added
+
+- **Open file…** at the bottom of the source menu: Undavi plays a song from a file
+  itself (mp3, FLAC, WAV or Ogg Vorbis), shows it as it shows what a player plays
+  (title, artist, album and cover from its tags; lyrics from an `.lrc` file next to it
+  or LRCLIB), and the playback bar plays, pauses, seeks, repeats and sets its volume
+  (the bars follow it, and the next song keeps it). Where there's no file chooser (Linux
+  without one), a pop-up says what to install.
+- **Shader effects** shaders with `fn effect(uv, t)` change what the visualizer or the
+  background has drawn (it's in `image(uv)`), without drawing it themselves. Add any
+  number under Visualizer or Background → Shader effects, turn them off, reorder or
+  remove them; each has its own settings, and they're part of the section's presets.
+  An `@for visualizer` or `@for background` line keeps an effect to one of the two.
+  Three new examples: Particles (for the background), Embers (sparks from the bars)
+  and Chromatic (either). See `docs/shaders.md`.
+- Presets are files you can share: each preset is a `.usp` file and each preset group
+  a `.ugp` file in the `presets` folder next to the settings (**Open folder** on the
+  Presets page). Put one someone sent you in the folder and it shows up; Undavi
+  notices files added, changed or deleted by hand. Your presets move there by
+  themselves.
+- **Choose what to save** in the preset menu: the stars turn into checkboxes, to save
+  only some of a section's settings in a new preset. At first, what's changed from the
+  preset in use is checked; **Check all** checks everything (and then unchecks it).
+  Loading that preset changes only what it holds.
+- A preset group keeps what was changed in each of its presets when it was made, and
+  points to its presets by name, so changing a preset changes the groups it's in.
+- **Export to share**, under a preset's or a group's pencil, puts it in Downloads: a
+  preset as its `.usp` file, a group as a `.ugp` with your presets in it, and either
+  with your shaders it uses (its style, its effects, a custom warp). Open one
+  (double-click it) or drop it on Undavi and it's added, a group with its presets, and
+  the shaders into your shaders folder (dropping works on Windows, macOS and X11:
+  Wayland doesn't pass dropped files on yet). What you already have isn't added twice,
+  and a taken name gets a number.
+- `.usp` and `.ugp` files open with Undavi: the installer, `install.ps1` and
+  `install.sh` register them, with Undavi's icon.
+- Shaders and presets can be sorted into folders inside their folders (up to 8 deep),
+  like `shaders/effects/` or `presets/colors/catppuccin/`. Two shaders can't share a
+  name; the one higher up is used, and the other says so.
+
+- Presets for songs: under a preset's or a group's pencil, **Use for** the song that's
+  playing (by its title, artist and album). When it plays, its group is used, then its
+  presets; when the next song starts, the settings go back, except what you changed
+  meanwhile. Songs are kept in the preset's file, so they're shared with it. While the
+  settings are open, songs leave them as they are.
+
+### Changed
+
+- There's only ever one Undavi: starting it again brings the one that's running to the
+  front (with any files it was opened with added) instead of opening another.
+- Cancel in the settings puts the settings back, but no longer the presets: they're
+  files, saved as soon as they're saved, renamed or deleted.
+- The settings file is version 5: it names the presets (and the one in use) rather
+  than numbering them. Older files are upgraded.
+- The preview's **Window** shape is the window at its size (it was a 1440 × 900
+  window), so the preview shows the screen as it is: the lyrics wrap where they do.
+
+### Fixed
+
+- In Spotlight, lyrics that run past the top or bottom of their column fade out row by
+  row instead of being cut off.
+
 ## [1.0.0-alpha.2] - 2026-11-26
 
 ### Fixed
@@ -185,6 +250,8 @@ The first public release.
 - Settings saved in a versioned file, with automatic migration from older
   versions and from Muvijo, Undavi's previous name.
 
+[Unreleased]: https://github.com/karsoncaliff/undavi/compare/v1.0.0-beta...HEAD
+[1.0.0-beta]: https://github.com/karsoncaliff/undavi/compare/v1.0.0-alpha.2...v1.0.0-beta
 [1.0.0-alpha.2]: https://github.com/karsoncaliff/undavi/compare/v1.0.0-alpha...v1.0.0-alpha.2
 [1.0.0-alpha]: https://github.com/karsoncaliff/undavi/compare/v0.10.0...v1.0.0-alpha
 [0.10.0]: https://github.com/karsoncaliff/undavi/compare/v0.9.0...v0.10.0

@@ -5,9 +5,9 @@
 //!
 //! | Module | What it does |
 //! |---|---|
-//! | [`audio`] | Captures system audio (or any input) and turns it into spectra. |
+//! | [`audio`] | Captures system audio (or any input), or plays a song from a file, and turns it into spectra. |
 //! | [`spectrum`] | Turns spectra into animated bar heights, beats and a noise gate. |
-//! | [`settings`] | The settings model, presets, and loading/saving them. |
+//! | [`settings`] | The settings model, presets (files of their own, to share), and loading/saving them. |
 //! | [`lyrics`] | Parses LRC and Lyricsfile lyrics and fetches them from LRCLIB. |
 //! | [`media`] | What the music player is playing, and controlling it. |
 //!
@@ -35,8 +35,12 @@ mod art;
 mod backdrop;
 mod background;
 mod controls;
+mod dialog;
+mod effects;
 mod focus;
+mod folders;
 mod icons;
+mod instance;
 mod karaoke;
 mod layout;
 mod meter;
@@ -47,6 +51,7 @@ mod theme;
 mod update;
 mod view;
 mod visualizer;
+mod zip;
 
 use iced::{Size, window};
 
@@ -101,12 +106,24 @@ fn prefer_direct3d() {
     }
 }
 
-/// Open the Undavi window and run until it's closed.
+/// Open the Undavi window and run until it's closed, with the preset and group files
+/// on the command line added. If Undavi is running already, that one gets the files
+/// and comes to the front instead: there's only ever one.
 ///
 /// # Errors
 ///
 /// Fails if no window or graphics device could be created.
 pub fn run() -> iced::Result {
+    let files = instance::files_in(std::env::args_os().skip(1));
+    let replacing = std::env::args_os().any(|a| a == instance::REPLACING);
+    let settings = settings::config_path();
+    let channel = instance::Channel::for_settings(settings.as_deref().and_then(|p| p.parent()));
+    match instance::claim(channel.as_ref(), &files, replacing) {
+        instance::Claim::Handed => return Ok(()),
+        instance::Claim::First(listener) => instance::listen(listener),
+        instance::Claim::Alone => {}
+    }
+    instance::opened(files);
     #[cfg(windows)]
     prefer_direct3d();
     let mut app = iced::application(app::App::new, app::App::update, app::App::view)

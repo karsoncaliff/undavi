@@ -13,7 +13,7 @@
   <a href="LICENSE"><img src="https://img.shields.io/github/license/karsoncaliff/undavi" alt="License: GPL-3.0"></a>
 </p>
 
-https://github.com/user-attachments/assets/113cb537-b453-4312-9901-2768c247f9f7
+<!----->
 
 ---
 
@@ -23,6 +23,8 @@ https://github.com/user-attachments/assets/113cb537-b453-4312-9901-2768c247f9f7
   app such as Spotify or Firefox, whichever app your music player is, a specific
   output, or a microphone. Reconnects by itself if the device or audio server goes
   away.
+- **Songs from files:** Undavi plays an mp3, FLAC, WAV or Ogg Vorbis file itself, with
+  its title, artist and cover from its tags.
 - **Three visualizers:** bars, a ring of bars around the spinning album cover, or a
   smooth wave. Mirror them, split them into left/right or mid/side, add segments,
   peak caps and a glow on the beat, and color them with built-in palettes, your own
@@ -30,10 +32,12 @@ https://github.com/user-attachments/assets/113cb537-b453-4312-9901-2768c247f9f7
 - **Backgrounds** of blurred album art, soft ambient color or a solid color. The
   art and the ambient color can drift, rotate or flow like liquid, and pulse with
   the bass or drums. Color effects, a vignette and film grain go over any of them.
-- **Your own shaders,** for visualizers and backgrounds alike. A
+- **Your own shaders,** for visualizers and backgrounds alike, and effects over
+  them: floating particles over the background, sparks from the bars, anything that
+  changes what's drawn. Stack as many as you like, in the order you like. A
   [WGSL file](docs/shaders.md) can follow the music, add its own sliders and
   switches to the settings, and reloads when you save it. Start from a copy of a
-  built-in one, or from the five examples.
+  built-in one, or from the eight examples.
 - **Synced lyrics,** word by word when available, from
   [LRCLIB](https://lrclib.net) or a `.lrc` file next to the song. Click a line
   to jump to it.
@@ -43,10 +47,12 @@ https://github.com/user-attachments/assets/113cb537-b453-4312-9901-2768c247f9f7
 - **Playback bar:** on the background, in a card or docked along the bottom, full or
   compact, with the seek bar's curve, lines and handle the way you like them.
 - **Live preview:** the settings show the whole screen as you change it, in the
-  shape of a regular window, an ultrawide screen or a narrow window. You can also
-  search the settings, undo one you changed, and Cancel puts everything back.
+  shape of the window, an ultrawide screen or a narrow window. You can also
+  search the settings, undo one you changed, and Cancel puts every setting back.
 - **Presets** for each section of the settings, built-in and your own, to mix and
-  match, and groups of them to switch several sections at once.
+  match, and groups of them to switch several sections at once. A preset can hold
+  only the settings you pick, can be for songs (it's used while one of them plays),
+  and each is a file you can share (a group with its presets).
 - **Quick settings:** star the settings you change most, and they're one click away.
 - **Fine tuning:** sensitivity, spread, rise and fall times, gravity, level range,
   contrast, frequency range and scale (log, mel, linear), a three-band EQ,
@@ -68,6 +74,7 @@ https://github.com/user-attachments/assets/113cb537-b453-4312-9901-2768c247f9f7
 |---|---|---|
 | **System** | Wayland or X11; see [below](#linux-distributions) | 64-bit Windows 11, or Windows 10 version 2004 and newer |
 | **Sound** | PipeWire as the sound server, for system audio and single apps. Without it, Undavi can still visualize an input such as a microphone. | Nothing more |
+| **Songs from files** | A file chooser for **Open file…**: xdg-desktop-portal with a portal that has one, such as xdg-desktop-portal-gtk or xdg-desktop-portal-kde (most desktops come with one). | Nothing more |
 | **Music player** | One that supports MPRIS, for track info, album art, lyrics and playback controls. Most do: Spotify, Firefox, Chromium-based browsers, VLC, Rhythmbox, Elisa, Lollypop, Strawberry, and mpv with the `mpv-mpris` plugin. | One that shows up in the media controls (next to the volume in the quick settings). Most do: Spotify, browsers, Media Player, and many more. |
 | **Graphics** | Vulkan, or OpenGL 3.3 / OpenGL ES 3.0 | DirectX 12, Vulkan or OpenGL 3.3 |
 | **Building** | Rust 1.90 or newer, plus the libraries in [CONTRIBUTING.md](CONTRIBUTING.md#building) | Rust 1.90 or newer, plus the [Visual Studio C++ build tools](CONTRIBUTING.md#building) |
@@ -171,10 +178,16 @@ click the source button at the top to pick something else:
   other sounds don't move the bars. **Music player** follows whichever app is
   playing the current song. (On Linux, with PipeWire only.)
 - **Outputs** and **Inputs:** a specific device, or a microphone.
+- **Open file…** (at the bottom): Undavi plays a song from a file itself (mp3, FLAC,
+  WAV or Ogg Vorbis), and the playback bar plays, pauses, seeks and sets its volume
+  (which the next song keeps).
+  Its title, artist, album and cover come from its tags, and its lyrics from an `.lrc`
+  file next to it or LRCLIB. It stops at the end (or starts again, with repeat on).
 
-Undavi remembers your choice.
+Undavi remembers your choice (but not a song from a file: it starts with what you
+heard before).
 
-https://github.com/user-attachments/assets/4d3b0ed7-97ae-42ae-b219-8fa4f2743f4a
+<!----->
 
 Click the Undavi logo for the About panel below it. If the song's info is stuck, the
 button next to the logo connects to your music player again, and looks for the cover and
@@ -200,10 +213,21 @@ it was when you opened it.
   to redo it. Loading a preset is a new start.
 - **Presets:** each section has its own. Pick one from the menu at the top right of
   the section, or save your own there; rename, reorder and delete yours with the
-  pencil. **Presets**, at the end of the tree, lists all of them, and is where you make
-  preset groups: a preset for each section you like, loaded together.
-- **Preview:** the whole screen in the shape of a regular window, an ultrawide
-  screen or a narrow window, or only the part the section affects. **Peek at full
+  pencil. **Choose what to save** turns the stars into checkboxes, to save only some
+  settings: loading that preset changes only those. **Presets**, at the end of the
+  tree, lists all of them, and is where you make preset groups: a preset for each
+  section you like, loaded together, with what you'd changed in them.
+- **Presets for songs:** **Use for** under a preset's or a group's pencil adds the
+  song that's playing. When it plays, its group and presets are used; when the
+  next song starts, the settings go back, except what you changed meanwhile.
+- **Sharing presets:** each preset and group is a file in the `presets` folder (**Open
+  folder** on the Presets page, under Sharing), in folders of your own if you like.
+  Presets are `.usp` files and groups `.ugp` files. **Export to share**, under a
+  preset's or a group's pencil, puts one in Downloads (a group with your presets in
+  it, and either with your shaders it uses); open one (double-click it), or drop it on Undavi (on Windows, macOS and X11), to
+  add it, or put it in the folder, and it shows up.
+- **Preview:** the whole screen in the shape of the window (at its size), an
+  ultrawide screen or a narrow window, or only the part the section affects. **Peek at full
   size** hides the settings for a look at the real thing.
 
 ### Sound
@@ -218,7 +242,7 @@ beats and tempo, and lists the frame rate, audio source and player. It also sugg
 which slider to move when the bars sit too low, max out, or miss the beat. Each part
 can be hidden.
 
-https://github.com/user-attachments/assets/19622230-3d25-403f-bfd1-58fe59f63e71
+<!----->
 
 ### Visualizer and Colors
 
@@ -228,7 +252,7 @@ segments, peak caps and glow (with a meter of the beat it follows). Everything i
 drawn on the GPU, and each visualizer has its own settings, declared in its shader
 (yours can too). The palette and the accent color are in Colors.
 
-https://github.com/user-attachments/assets/82fd0dca-c728-4cf5-9f08-5ec6a7761231
+<!----->
 
 ### Background
 
@@ -249,7 +273,7 @@ does over the bars, when the controls hide, the frame rate, (where the desktop a
 staying on top, whether Undavi checks for updates and installs them, and whether that
 includes unstable versions.
 
-https://github.com/user-attachments/assets/4f4a0219-77c5-40e9-aba1-8365805c0257
+<!----->
 
 ### Keyboard shortcuts
 
@@ -285,10 +309,10 @@ Undavi has no accounts, ads or telemetry. It only goes online for three things:
 
 ## Settings
 
-Settings and presets are saved automatically in
-`~/.config/undavi/settings.json` (`%APPDATA%\undavi` on Windows,
-`~/Library/Application Support/undavi` on macOS). To start over, quit Undavi and
-delete that file.
+Settings are saved automatically in `~/.config/undavi/settings.json`
+(`%APPDATA%\undavi` on Windows, `~/Library/Application Support/undavi` on macOS),
+and your presets in the `presets` folder next to it. To start over, quit Undavi and
+delete that file (and the folder, for the presets too).
 
 ## Roadmap
 

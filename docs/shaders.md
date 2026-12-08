@@ -8,9 +8,12 @@ source is in [`assets/shaders/visualizers/`](../assets/shaders/visualizers/) and
 
 - **Visualizer:** pick one under **Visualizer → Style**.
 - **Background:** pick one under **Background → Style**.
+- **Effects:** add any number over either, under **Visualizer → Shader effects** or
+  **Background → Shader effects**. They change what's been drawn (add particles,
+  split colors, …) without drawing it themselves.
 
 Each shader declares its own settings (see [Settings](#settings)), and the settings
-window shows those, under the styles. Only a few settings are the same for every
+window shows those, under the styles (an effect's, under the effects). Only a few settings are the same for every
 shader: the **Colors** section, and the **Effects** (Dim, saturation, brightness,
 contrast, accent tint, vignette and grain) at the end of Background.
 
@@ -22,20 +25,27 @@ Your own shaders come from your shaders folder:
 | Windows | `%APPDATA%\undavi\shaders\` |
 | macOS | `~/Library/Application Support/undavi/shaders/` |
 
-**Open folder** under the styles creates the folder, with five examples, the
+**Open folder** under the styles creates the folder, with eight examples, the
 first time. Examples added in later versions of Undavi show up in an existing
 folder by themselves; one you delete stays deleted, and one you edit is left
 alone (the folder's `.examples` file keeps track). Every `.wgsl` file in it shows
-up in a list. Undavi re-reads a file whenever you save it, so you can edit with
-the app open and watch the result. **Make a copy** puts a copy of the built-in
+up in a list, and so does every one in the folders in it (up to 8 deep), so you can
+sort them into `effects/` or a folder per pack; hidden files and folders, whose names
+start with `.`, are left out. A shader's name is its file's, wherever it is. Undavi
+re-reads a file whenever you save it, so you can edit with the app open and watch the
+result. **Make a copy** puts a copy of the built-in
 shader in use in the folder (as `bars-copy.wgsl`, say), as a starting point.
+
+A preset you export takes your shaders it uses with it, and adding one someone sent
+you puts them in your folder (as `<name>-2.wgsl` if you have another shader with that
+name). See [Settings](settings.md#sharing-presets).
 
 Shaders are written in [WGSL](https://www.w3.org/TR/WGSL/), the shading language
 of WebGPU.
 
-## Three kinds
+## Four kinds
 
-A file defines one of these three functions. Which one decides what it does,
+A file defines one of these four functions. Which one decides what it does,
 and which list it shows up in.
 
 ### `warp`: move the art around
@@ -114,6 +124,45 @@ fn visualizer(uv: vec2<f32>, t: f32) -> vec4<f32> {
 The palette and gradient (Colors) apply to every visualizer, through
 `bar_color`.
 
+### `effect`: change what's drawn
+
+```wgsl
+fn effect(uv: vec2<f32>, t: f32) -> vec4<f32>
+```
+
+An effect goes over the visualizer or the background, after what's drawn there.
+`image(uv)` is what's there so far, red, green, blue and alpha (all 0 to 1), and what
+you return takes its place. `uv` and `t` are the same as in what it goes over: the
+visualizer's area and the seconds of music, or the window and the background clock.
+
+```wgsl
+// Scanlines: darker every other line of pixels, a little more on the beat.
+// @setting strength: int(0, 100) = 30 "Strength" "%"
+fn effect(uv: vec2<f32>, t: f32) -> vec4<f32> {
+    let line = fract(uv.y / texel().y * 0.5);
+    let dark = select(0.0, f32(settings.strength) / 100.0 * (0.8 + 0.2 * beat()), line < 0.5);
+    let c = image(uv);
+    return vec4<f32>(c.rgb * (1.0 - dark), c.a);
+}
+```
+
+- **Where:** `// @for visualizer` or `// @for background` makes it an effect for
+  that place only, and it's offered only there. Without the line, it's offered where
+  it works: an effect that calls `spectrum` only works over the visualizer, one that
+  uses only what both have works over either. (One that has an error is offered in
+  both, so you can see the error.)
+- **Several at once:** they run in the order of the list, each over the one before;
+  the arrows move one up or down. Each is in a list once, with its own settings.
+- **The visualizer:** where alpha is 0, the background shows through. An effect
+  only draws inside the visualizer's area.
+- **The background:** it comes after the Effects (Dim, vignette, grain, …), and
+  stays opaque: alpha is ignored.
+
+**Shader effects** in each section lists the effects added, with a switch to turn
+one off without losing its place or settings, the arrows, and a button to remove
+it, and under them the effect files there are to add. The effects in use are part
+of the section's presets.
+
 ## Settings
 
 A shader lists its settings in comments, anywhere in the file (the built-ins put
@@ -155,6 +204,8 @@ option after the listed ones.
   those options, `if motion != "Still"` for any other. Join several with `or`, or
   with `and` (not both in one condition).
 - `@no-dim` (a background only) leaves the Dim out, as Solid does.
+- `@for visualizer` or `@for background` (an effect only) says where it goes; see
+  [`effect`](#effect-change-whats-drawn).
 
 Ids are lowercase letters, digits and `_`, and can't be a word WGSL keeps for
 itself (`layout`, `type`, `loop`, …). **Reset these settings** puts
@@ -177,7 +228,9 @@ get that behavior, with whatever range and label you like:
 | `speed` | int (%) | background | how fast `t` runs |
 | `pulse`, `pulse_source`, `pulse_amount`, `pulse_style` | toggle; `"Bass"`/`"Drums"`; int (%); `"Swell"`/`"Brighten"`/`"Zoom"`/`"Focus"` | background | the beat pulse (`pulse()`, `swell()`, the dim lifting) |
 
-A warp's ids are added to its background's, so they mustn't be one of those.
+A warp's ids are added to its background's, so they mustn't be one of those. An
+effect's are only its own: Undavi doesn't read any of them. Its settings go under its
+name in the settings, unless it has `@section` lines.
 
 ## What you can use
 
@@ -202,7 +255,7 @@ these in any kind:
 | `has_cover() -> bool` | whether there's a cover |
 | `cover(uv: vec2<f32>) -> vec3<f32>` | the current cover (0..1 across it); in a background, the Ambient circles when there's none, in a visualizer, dark gray |
 
-In a background only:
+In a background (and an effect over it) only:
 
 | Name | Gives |
 |---|---|
@@ -211,7 +264,14 @@ In a background only:
 | `album(p, arrangement, zoom, motion, t)` | the cover at `p` the way Album art draws it |
 | `ambient(p, motion, t)` | the Ambient circles at `p` |
 
-In a visualizer only:
+In an effect only:
+
+| Name | Gives |
+|---|---|
+| `image(uv: vec2<f32>) -> vec4<f32>` | what's drawn so far at `uv` (0..1 across the area): red, green, blue and alpha, 0..1 |
+| `texel() -> vec2<f32>` | the size of one of the image's pixels, in `uv` |
+
+In a visualizer (and an effect over it) only:
 
 | Name | Gives |
 |---|---|
@@ -246,15 +306,18 @@ error: no definition in scope for identifier: `nope`
 ```
 
 While the picked shader has an error, Bars (or Album art) stands in, and the
-settings say why. Your pick is kept: fix the file and save, and it's back within a
+settings say why. An effect with an error is left out, and its row under Shader
+effects shows the message. Your pick is kept: fix the file and save, and it's back within a
 second. A file can't take a built-in's name (`bars.wgsl`, say); copies get their
-own.
+own. Nor can two files share a name: the one nearest the top of the folder (then the
+first by its folders' names) is used, and the other says so.
 
 ## Performance
 
 A background runs for every pixel at half the window's resolution, a visualizer
 for every pixel of its area, every frame. Simple math is free; long loops and
-many noise calls add up, especially in full screen. A shader that runs for a very
+many noise calls add up, especially in full screen. Each effect runs once more for
+every pixel of its area, at full resolution. A shader that runs for a very
 long time (an endless loop, say) can stall the screen until the graphics driver
 resets the card. If that happens, move the file out of the folder.
 
@@ -270,3 +333,6 @@ own. Their source is in [`assets/shaders/examples/`](../assets/shaders/examples/
 | `plasma.wgsl` | scene | The classic demoscene plasma, colored with the cover's palette. |
 | `led-meter.wgsl` | visualizer | A hi-fi LED spectrum display: lit cells and falling peaks. |
 | `orbit.wgsl` | visualizer | The spectrum wrapped around a circle as one glowing curve. |
+| `particles.wgsl` | effect (background) | Soft specks of light drifting up in three layers, lighting up on the beat. |
+| `embers.wgsl` | effect (visualizer) | Sparks rising from the bars, more where it's loud. |
+| `chromatic.wgsl` | effect (either) | Splits red and blue apart from the middle, more on the beat. |

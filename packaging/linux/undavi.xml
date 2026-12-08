@@ -1,0 +1,17 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!-- Undavi's file types, for shared-mime-info: presets (.usp) and preset groups (.ugp),
+     which open with Undavi (see undavi.desktop) and are added to it. -->
+<mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
+  <mime-type type="application/x-undavi-preset">
+    <comment>Undavi preset</comment>
+    <sub-class-of type="application/json"/>
+    <icon name="undavi"/>
+    <glob pattern="*.usp"/>
+  </mime-type>
+  <mime-type type="application/x-undavi-preset-group">
+    <comment>Undavi preset group</comment>
+    <sub-class-of type="application/zip"/>
+    <icon name="undavi"/>
+    <glob pattern="*.ugp"/>
+  </mime-type>
+</mime-info>

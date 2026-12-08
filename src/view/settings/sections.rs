@@ -5,10 +5,11 @@ use super::pictures::Picture;
 use super::rows::{Card, Group, Rows, seg};
 use super::signed;
 use crate::app::settings::{Change, Page, SettingKey};
-use crate::app::{App, Message, parse_hex};
+use crate::app::{App, EffectChange, Message, parse_hex};
 use crate::art::ramp;
 use crate::controls::SwatchFill;
 use crate::focus::FocusId;
+use crate::icons;
 use crate::lyrics::{Entry as LyricEntry, Lyrics, Source as LyricsSource, Status as LyricsStatus};
 use crate::settings::{
     ACCENT_BLUE, Accent, Action, ActionGroup, AdaptSpeed, BackgroundSettings, BarValue, BarsScroll,
@@ -24,10 +25,24 @@ use crate::update::Install;
 use crate::view::ellipsize;
 use crate::visualizer::is_solid;
 use iced::widget::{container, row, text};
-use iced::{Element, Length};
+use iced::{Alignment, Element, Length};
 
 /// How to write custom shaders.
 const SHADER_GUIDE: &str = "https://github.com/karsoncaliff/undavi/blob/main/docs/shaders.md";
+/// The heading over the visualizer's and the background's shader effects.
+const EFFECTS_GROUP: &str = "Shader effects";
+/// Focus indexes each effect's settings have (effect `n` starts at `n` times this).
+const EFFECT_SETTINGS: usize = 1000;
+
+/// What a shader declares, for its controls: the values now and as Undo leaves them,
+/// the heading for settings outside any `@section`, and the focus ids (an id and the
+/// index to start at).
+struct Declared<'a> {
+    resolved: &'a crate::shaders::settings::Resolved,
+    base: Option<crate::shaders::settings::Resolved>,
+    untitled: &'a str,
+    focus: (&'static str, usize),
+}
 
 /// The line under a page's title.
 pub fn description(page: Page) -> &'static str {
@@ -146,6 +161,7 @@ impl App {
                     ],
                 )];
                 out.extend(self.shader_outline(false));
+                out.extend(self.effects_outline(false));
                 out
             }
             SectionId::Colors => vec![
@@ -174,6 +190,7 @@ impl App {
                         "Grain",
                     ],
                 ));
+                out.extend(self.effects_outline(true));
                 out
             }
             SectionId::NowPlaying => {
@@ -234,22 +251,23 @@ impl App {
 
     /// The groups a shader's own settings make.
     fn shader_outline(&self, background: bool) -> Vec<Outline> {
-        let r = if background {
-            &self.bg.resolved
-        } else {
-            &self.vis.resolved
-        };
-        let mut out: Vec<Outline> = Vec::new();
-        for (i, d) in r.decls.items.iter().enumerate() {
-            if !r.visible(i) {
-                continue;
-            }
-            let title = d.section.as_deref().unwrap_or("Settings");
-            if out.last().is_none_or(|g| g.title != title) {
-                out.push(Outline::new(title, &[]));
-            }
-            if let Some(g) = out.last_mut() {
-                g.push(&d.label, &d.label);
+        let active = if background { &self.bg } else { &self.vis };
+        declared_outline(&active.resolved, "Settings")
+    }
+
+    /// The shader effects group, then the groups of the settings of those that are on.
+    fn effects_outline(&self, background: bool) -> Vec<Outline> {
+        let list = self.effects(background);
+        let mut group = Outline::new(EFFECTS_GROUP, &[]);
+        for effect in list {
+            group.push(&effect.label, &effect.label);
+        }
+        group.push("Add an effect", "Add an effect");
+        let mut out = vec![group];
+        for effect in list {
+            // (Each effect's groups are its own, even under the same heading.)
+            if let Some((_, r)) = effect.shader.as_ref().filter(|_| effect.on) {
+                out.extend(declared_outline(r, &effect.label));
             }
         }
         out
@@ -281,13 +299,17 @@ impl App {
             SectionId::Visualizer => {
                 let mut out = vec![self.style_group(rows, false)];
                 out.extend(self.shader_groups(rows, false));
+                out.push(self.effects_group(rows, false));
+                out.extend(self.effect_groups(rows, false));
                 out
             }
             SectionId::Colors => self.color_groups(rows),
             SectionId::Background => {
                 let mut out = vec![self.style_group(rows, true)];
                 out.extend(self.shader_groups(rows, true));
-                out.push(self.effects_group(rows));
+                out.push(self.color_effects_group(rows));
+                out.push(self.effects_group(rows, true));
+                out.extend(self.effect_groups(rows, true));
                 out
             }
             SectionId::NowPlaying => self.now_playing_groups(rows),
@@ -777,11 +799,7 @@ impl App {
     /// The settings the visualizer (or background) in use declares, one group per
     /// `@section`, with only the controls whose condition holds.
     fn shader_groups<'a>(&'a self, rows: &Rows<'a>, background: bool) -> Vec<Group<'a>> {
-        let r = if background {
-            &self.bg.resolved
-        } else {
-            &self.vis.resolved
-        };
+        let active = if background { &self.bg } else { &self.vis };
         let id = if background {
             "bg-setting"
         } else {
@@ -792,6 +810,43 @@ impl App {
             id: key.to_string(),
             value,
         };
+        let key = |id: &str| SettingKey::Shader {
+            background,
+            shader: active.name.clone(),
+            id: id.to_string(),
+        };
+        // Where the beat shows: under the switch for what follows it.
+        let beat = if background {
+            ("pulse", self.bg_beat.pulse())
+        } else {
+            ("glow", self.beat.pulse())
+        };
+        let declared = Declared {
+            resolved: &active.resolved,
+            base: self.declared_base(background),
+            untitled: "Settings",
+            focus: (id, 0),
+        };
+        self.declared_groups(rows, declared, &key, set, Some(beat))
+    }
+
+    /// The controls for what a shader declares (its `@setting` lines), one group per
+    /// `@section`, with only the ones whose condition holds. `key` names each
+    /// setting for undo and the quick settings, `set` changes it.
+    fn declared_groups<'a>(
+        &'a self,
+        rows: &Rows<'a>,
+        declared: Declared<'a>,
+        key: &dyn Fn(&str) -> SettingKey,
+        set: impl Fn(&str, serde_json::Value) -> Message + Clone + 'static,
+        beat: Option<(&str, f32)>,
+    ) -> Vec<Group<'a>> {
+        let Declared {
+            resolved: r,
+            base,
+            untitled,
+            focus: (id, first),
+        } = declared;
         let with_unit = |shown: String, unit: &str| {
             if unit.is_empty() || unit == "%" {
                 format!("{shown}{unit}")
@@ -800,28 +855,16 @@ impl App {
             }
         };
 
-        let active = if background { &self.bg } else { &self.vis };
-        let base = self.declared_base(background);
-        // Where the beat shows: under the switch for what follows it.
-        let (beat_switch, pulse) = if background {
-            ("pulse", self.bg_beat.pulse())
-        } else {
-            ("glow", self.beat.pulse())
-        };
         let mut groups: Vec<Group<'a>> = Vec::new();
         for (i, decl) in r.decls.items.iter().enumerate() {
             if !r.visible(i) {
                 continue;
             }
-            let title = decl.section.as_deref().unwrap_or("Settings");
+            let title = decl.section.as_deref().unwrap_or(untitled);
             if groups.last().is_none_or(|g| g.title != title) {
                 groups.push(rows.group(title));
             }
-            let setting = SettingKey::Shader {
-                background,
-                shader: active.name.clone(),
-                id: decl.id.clone(),
-            };
+            let setting = key(&decl.id);
             let differs = base
                 .as_ref()
                 .and_then(|b| b.values.get(i))
@@ -830,7 +873,8 @@ impl App {
             let help = decl.help.as_deref();
             let unit = decl.unit.as_deref().unwrap_or_default();
             let key = decl.id.clone();
-            let focus = FocusId::Indexed(id, i);
+            let focus = FocusId::Indexed(id, first + i);
+            let set = set.clone();
             let control: Element<'a, Message> = match (&decl.ty, &r.values[i]) {
                 (Type::Int { min, max, step }, Value::Int(v)) => rows.slider(
                     focus,
@@ -908,10 +952,172 @@ impl App {
             };
             if let Some(g) = groups.last_mut() {
                 g.rows.push(control);
-                if decl.id == beat_switch && r.values[i] == Value::Toggle(true) {
+                if let Some((switch, pulse)) = beat
+                    && decl.id == switch
+                    && r.values[i] == Value::Toggle(true)
+                {
                     g.rows.push(rows.plain(self.beat_meter(pulse)));
                 }
             }
+        }
+        groups
+    }
+
+    /// The shader effects over the visualizer (or background): one row each, to turn
+    /// it on or off, move it or remove it, then the ones there are to add.
+    fn effects_group<'a>(&'a self, rows: &Rows<'a>, background: bool) -> Group<'a> {
+        let list = self.effects(background);
+        let ids = crate::app::EFFECT_IDS[usize::from(background)];
+        let change = |index, change| Message::ChangeEffect {
+            background,
+            index,
+            change,
+        };
+        let ctx = &rows.ctx;
+        let mut group = rows.group(EFFECTS_GROUP);
+        let last = list.len().saturating_sub(1);
+        for (i, effect) in list.iter().enumerate() {
+            let label = effect.label.as_str();
+            // One for the other place says so, rather than why it doesn't work here.
+            let elsewhere = self
+                .shaders
+                .get(&effect.name)
+                .is_some_and(|e| e.kind == Some(ShaderKind::Effect) && !e.offered(background));
+            let help = match (&effect.problem, effect.on) {
+                (Some(_), _) if elsewhere => Some(format!(
+                    "Not drawn: it's for the {}",
+                    if background {
+                        "visualizer"
+                    } else {
+                        "background"
+                    }
+                )),
+                (Some(_), _) => Some("Not drawn: it has an error".to_string()),
+                (None, false) => Some("Off".to_string()),
+                (None, true) => None,
+            };
+            let on = FocusId::Indexed(ids[0], i);
+            rows.note_focus(label, &on);
+            let toggle = change(i, EffectChange::Toggle);
+            let focused = ctx.focus(on, Some(toggle.clone()), None);
+            let controls = row![
+                crate::controls::switch(effect.on, ctx.accent, focused, toggle),
+                ctx.icon_button(
+                    FocusId::Indexed(ids[1], i),
+                    icons::CHEVRON_UP,
+                    "Apply it sooner",
+                    (i > 0).then(|| change(i, EffectChange::Earlier)),
+                ),
+                ctx.icon_button(
+                    FocusId::Indexed(ids[2], i),
+                    icons::CHEVRON_DOWN,
+                    "Apply it later",
+                    (i < last).then(|| change(i, EffectChange::Later)),
+                ),
+                ctx.icon_button(
+                    FocusId::Indexed(ids[3], i),
+                    icons::CLOSE,
+                    "Remove it",
+                    Some(change(i, EffectChange::Remove)),
+                ),
+            ]
+            .spacing(4)
+            .align_y(Alignment::Center);
+            group = group.push(rows.row(label, help, controls));
+            // The whole message, with the line it's about.
+            if let Some(problem) = effect.problem.as_ref().filter(|_| !elsewhere) {
+                group = group.push(
+                    rows.plain(
+                        container(
+                            text(problem.as_str())
+                                .size(11)
+                                .font(iced::Font::MONOSPACE)
+                                .color(DANGER),
+                        )
+                        .padding(10)
+                        .width(Length::Fill)
+                        .style(dark_trough(false)),
+                    ),
+                );
+            }
+        }
+
+        // The rest of the effect files for this place, to add.
+        let addable: Vec<&shaders::Entry> = self
+            .shaders
+            .effects()
+            .filter(|e| e.offered(background) && !list.iter().any(|a| a.name == e.name))
+            .collect();
+        let help = if list.is_empty() && addable.is_empty() {
+            "Effects are shader files too: put one in the shaders folder"
+        } else {
+            "From the shaders folder; the first in the list is applied first"
+        };
+        let mut buttons = row![].spacing(2);
+        // (One with an error can be added too: its row says what's wrong.)
+        for (j, e) in addable.iter().enumerate() {
+            let msg = Message::AddEffect {
+                background,
+                name: e.name.clone(),
+            };
+            let label = format!("+ {}", ellipsize(&e.label, 20));
+            buttons = buttons.push(ctx.text_button(
+                FocusId::Indexed(ids[4], j),
+                label,
+                msg,
+                Length::Shrink,
+            ));
+        }
+        let folder = FocusId::Named(ids[4]);
+        rows.note_focus("Add an effect", &folder);
+        buttons = buttons.push(ctx.text_button(
+            folder,
+            "Open folder".into(),
+            Message::OpenShaderFolder,
+            Length::Shrink,
+        ));
+        group.push(rows.on(&["effects"]).stacked(
+            "Add an effect",
+            None,
+            Some(help.into()),
+            buttons.wrap(),
+        ))
+    }
+
+    /// The settings of each shader effect that's on, one group per `@section` (its
+    /// name for those before any).
+    fn effect_groups<'a>(&'a self, rows: &Rows<'a>, background: bool) -> Vec<Group<'a>> {
+        let list = self.effects(background);
+        let id = if background {
+            "bg-fx-setting"
+        } else {
+            "vis-fx-setting"
+        };
+        let mut groups = Vec::new();
+        for (n, effect) in list.iter().enumerate() {
+            let Some((_, resolved)) = effect.shader.as_ref().filter(|_| effect.on) else {
+                continue;
+            };
+            let name = effect.name.clone();
+            let set = move |key: &str, value: serde_json::Value| Message::SetEffectValue {
+                background,
+                effect: name.clone(),
+                id: key.to_string(),
+                value,
+            };
+            let key = |id: &str| SettingKey::Effect {
+                background,
+                effect: effect.name.clone(),
+                id: id.to_string(),
+            };
+            let label = effect.label.as_str();
+            let declared = Declared {
+                resolved,
+                base: self.declared_effect_base(background, &effect.name),
+                untitled: label,
+                focus: (id, n * EFFECT_SETTINGS),
+            };
+            groups.extend(self.declared_groups(rows, declared, &key, set, None));
         }
         groups
     }
@@ -1061,7 +1267,7 @@ impl App {
     }
 
     /// The effects every background gets.
-    fn effects_group<'a>(&'a self, rows: &Rows<'a>) -> Group<'a> {
+    fn color_effects_group<'a>(&'a self, rows: &Rows<'a>) -> Group<'a> {
         let b: &BackgroundSettings = &self.sections.background;
         let set = |f: fn(&mut BackgroundSettings, f32)| {
             let base = b.clone();
@@ -1790,4 +1996,23 @@ fn contrast_label(c: u8) -> String {
         65..=100 => format!("Punchy \u{00B7} {c}"),
         _ => format!("Linear \u{00B7} {c}"),
     }
+}
+
+/// The groups the visible settings of a shader make: one per `@section`, and
+/// `untitled` for those before any.
+fn declared_outline(resolved: &shaders::settings::Resolved, untitled: &str) -> Vec<Outline> {
+    let mut out: Vec<Outline> = Vec::new();
+    for (i, d) in resolved.decls.items.iter().enumerate() {
+        if !resolved.visible(i) {
+            continue;
+        }
+        let title = d.section.as_deref().unwrap_or(untitled);
+        if out.last().is_none_or(|g| g.title != title) {
+            out.push(Outline::new(title, &[]));
+        }
+        if let Some(g) = out.last_mut() {
+            g.push(&d.label, &d.label);
+        }
+    }
+    out
 }

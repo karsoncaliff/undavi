@@ -107,6 +107,29 @@ pub struct Decls {
     pub items: Vec<Decl>,
     /// `@no-dim`: the global Dim doesn't apply (a background of a chosen color).
     pub no_dim: bool,
+    /// `@for visualizer` or `@for background`: the one place an effect goes.
+    pub only: Option<Over>,
+}
+
+/// What an effect goes over.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Over {
+    Visualizer,
+    Background,
+}
+
+impl Over {
+    pub fn is_background(self) -> bool {
+        self == Over::Background
+    }
+
+    /// As the `@for` line has it.
+    pub fn name(self) -> &'static str {
+        match self {
+            Over::Visualizer => "visualizer",
+            Over::Background => "background",
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -462,6 +485,19 @@ pub fn parse(src: &str, file: &str) -> Result<Decls, String> {
                 None => return Err(at("`@help` goes after the `@setting` it explains".into())),
             },
             "no-dim" => decls.no_dim = true,
+            "for" => {
+                let over = match rest {
+                    "visualizer" => Over::Visualizer,
+                    "background" => Over::Background,
+                    _ => return Err(at("`@for` takes `visualizer` or `background`".into())),
+                };
+                if decls.only.is_some_and(|o| o != over) {
+                    return Err(at(
+                        "an effect is for one place, or both without `@for`".into()
+                    ));
+                }
+                decls.only = Some(over);
+            }
             other => return Err(at(format!("unknown `@{other}`"))),
         }
     }
@@ -823,6 +859,15 @@ fn visualizer(uv: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(0.0); }
         assert!(bad("// @setting c: choice(\"A\") = \"B\" \"C\"").contains("isn't one of"));
         assert!(bad("// @setting a: int(0, 1) = 0 \"A\" if nothing").contains("no `nothing`"));
         assert!(bad("// @frobnicate").contains("unknown `@frobnicate`"));
+        assert!(bad("// @for lyrics").contains("`visualizer` or `background`"));
+        assert!(bad("// @for visualizer\n// @for background").starts_with("x.wgsl:2:"));
+        let only = |src: &str| parse(src, "x.wgsl").unwrap().only;
+        assert_eq!(only("// @for background"), Some(Over::Background));
+        assert_eq!(
+            only("// @for visualizer\n// @for visualizer"),
+            Some(Over::Visualizer)
+        );
+        assert_eq!(only(""), None);
         assert!(bad("// @setting Big: toggle = true \"B\"").contains("can't be a setting name"));
         // Ordinary comments are left alone.
         assert_eq!(

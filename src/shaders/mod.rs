@@ -1,5 +1,5 @@
 //! Shaders: the built-in visualizers and backgrounds, and your own `.wgsl` files
-//! in `~/.config/undavi/shaders/`. See `docs/shaders.md`.
+//! in `~/.config/undavi/shaders/` (and the folders in it). See `docs/shaders.md`.
 //!
 //! A file defines one of
 //!
@@ -8,12 +8,15 @@
 //! - `fn scene(uv: vec2<f32>, t: f32) -> vec3<f32>`: a background, picked under
 //!   Background → Style (Solid, Album art and Ambient too);
 //! - `fn warp(q: vec2<f32>, t: f32) -> vec2<f32>`: an animation for the Album art
-//!   and Ambient backgrounds, offered next to Liquid, Warp and Spiral.
+//!   and Ambient backgrounds, offered next to Liquid, Warp and Spiral;
+//! - `fn effect(uv: vec2<f32>, t: f32) -> vec4<f32>`: an effect over the visualizer or
+//!   the background, which changes what's been drawn there (`effect.wgsl`). Any
+//!   number of them, in order, under Visualizer or Background → Shader effects.
 //!
 //! Its `// @setting` lines declare its settings (`settings.rs`). The file goes in
 //! front of the prelude it builds on (`visualizer.wgsl` or `scene.wgsl` in
-//! `assets/shaders/`, after `common.wgsl`), then its generated `settings` struct
-//! and the hooks calling into it. Everything is checked with naga before
+//! `assets/shaders/`, after `common.wgsl`; an effect's is prepared for both), then its
+//! generated `settings` struct and the hooks calling into it. Everything is checked with naga before
 //! it reaches the GPU, so a mistake shows as a message with its line instead of a
 //! crash. Files are re-read when they change.
 
@@ -32,10 +35,15 @@ const COMMON: &str = include_str!("../../assets/shaders/common.wgsl");
 const SCENE: &str = include_str!("../../assets/shaders/scene.wgsl");
 /// The prelude for visualizers.
 const VISUALIZER: &str = include_str!("../../assets/shaders/visualizer.wgsl");
+/// What effects get besides their place's prelude.
+const EFFECT: &str = include_str!("../../assets/shaders/effect.wgsl");
 
 /// Where each prelude puts the `settings` uniform.
 const SCENE_SETTINGS_BINDING: u32 = 5;
 const VISUALIZER_SETTINGS_BINDING: u32 = 3;
+/// Where an effect gets what's been drawn so far.
+pub const SCENE_IMAGE_BINDING: u32 = 6;
+pub const VISUALIZER_IMAGE_BINDING: u32 = 4;
 
 const NO_WARP: &str = "fn undavi_custom_warp(q: vec2<f32>, t: f32) -> vec2<f32> { return q; }";
 const CALL_WARP: &str =
@@ -44,6 +52,29 @@ const CALL_SCENE: &str =
     "fn undavi_custom_scene(uv: vec2<f32>, t: f32) -> vec3<f32> { return scene(uv, t); }";
 const CALL_VISUALIZER: &str =
     "fn undavi_custom_visualizer(uv: vec2<f32>, t: f32) -> vec4<f32> { return visualizer(uv, t); }";
+
+/// An effect over the visualizer: what the prelude's own entry point calls (unused),
+/// and the entry point that runs the effect. The result goes into a texture with
+/// premultiplied colors.
+const VISUALIZER_EFFECT: &str = "\
+fn undavi_custom_visualizer(uv: vec2<f32>, t: f32) -> vec4<f32> { return image(uv); }
+@fragment
+fn undavi_fs_effect(in: UndaviFullOut) -> @location(0) vec4<f32> {
+    let c = effect(in.uv, undavi_v.size.z);
+    let a = clamp(c.a, 0.0, 1.0);
+    return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)) * a, a);
+}
+";
+/// The same over the background, which stays opaque.
+const SCENE_EFFECT: &str = "\
+fn undavi_custom_scene(uv: vec2<f32>, t: f32) -> vec3<f32> { return image(uv).rgb; }
+@fragment
+fn undavi_fs_effect(in: UndaviVOut) -> @location(0) vec4<f32> {
+    undavi_slot = undavi_u.fade.y;
+    let c = effect(in.uv, undavi_u.size.z);
+    return vec4<f32>(clamp(c.rgb, vec3<f32>(0.0), vec3<f32>(1.0)), 1.0);
+}
+";
 
 /// Built-in shader names (a file can't take them).
 pub const BARS: &str = "bars";
@@ -106,7 +137,7 @@ pub fn builtin(name: &str) -> Option<&'static Builtin> {
 }
 
 /// The examples put in a new shaders folder.
-pub const EXAMPLES: [(&str, &str); 5] = [
+pub const EXAMPLES: [(&str, &str); 8] = [
     (
         "kaleidoscope.wgsl",
         include_str!("../../assets/shaders/examples/kaleidoscope.wgsl"),
@@ -127,6 +158,18 @@ pub const EXAMPLES: [(&str, &str); 5] = [
         "orbit.wgsl",
         include_str!("../../assets/shaders/examples/orbit.wgsl"),
     ),
+    (
+        "particles.wgsl",
+        include_str!("../../assets/shaders/examples/particles.wgsl"),
+    ),
+    (
+        "embers.wgsl",
+        include_str!("../../assets/shaders/examples/embers.wgsl"),
+    ),
+    (
+        "chromatic.wgsl",
+        include_str!("../../assets/shaders/examples/chromatic.wgsl"),
+    ),
 ];
 
 /// How often the folder is checked for new or changed files.
@@ -141,12 +184,14 @@ pub enum Kind {
     Scene,
     /// A visualizer (`fn visualizer`).
     Visualizer,
+    /// An effect over the visualizer or the background (`fn effect`).
+    Effect,
 }
 
 impl Kind {
-    /// Background shaders (scenes, and the warps they offer) rather than visualizers.
+    /// Background shaders (scenes, and the warps they offer).
     pub fn is_background(self) -> bool {
-        self != Kind::Visualizer
+        matches!(self, Kind::Scene | Kind::Warp)
     }
 }
 
@@ -192,11 +237,52 @@ fn compose(code: &str, kind: Kind, decls: &Decls, warp: Option<&str>) -> String 
                 decls.wgsl(SCENE_SETTINGS_BINDING)
             )
         }
+        // (See `compose_effect`.)
+        Kind::Effect => compose_effect(code, false, decls),
     }
 }
 
+/// An effect's full source, for the background or the visualizer: the file, then
+/// that place's prelude, what effects get, its `settings` and the hooks.
+fn compose_effect(code: &str, background: bool, decls: &Decls) -> String {
+    let (prelude, settings, image, hooks) = if background {
+        (
+            format!("{SCENE}\n{NO_WARP}"),
+            SCENE_SETTINGS_BINDING,
+            SCENE_IMAGE_BINDING,
+            SCENE_EFFECT,
+        )
+    } else {
+        (
+            VISUALIZER.to_string(),
+            VISUALIZER_SETTINGS_BINDING,
+            VISUALIZER_IMAGE_BINDING,
+            VISUALIZER_EFFECT,
+        )
+    };
+    format!(
+        "{code}\n{COMMON}\n{prelude}\n\
+         @group(0) @binding({image}) var undavi_image: texture_2d<f32>;\n\
+         {EFFECT}\n{}\n{hooks}",
+        decls.wgsl(settings)
+    )
+}
+
+/// Read an effect's settings, and compose and check it for the background or the
+/// visualizer.
+pub fn prepare_effect(code: &str, file: &str, background: bool) -> Result<Prepared, String> {
+    let decls = settings::parse(code, file)?;
+    let source = compose_effect(code, background, &decls);
+    validate(&source, file)?;
+    Ok(Prepared {
+        decls,
+        compiled: Compiled::new(source),
+    })
+}
+
 /// Read a shader's settings, compose it and check it. `kind` is Visualizer or
-/// Scene; `warp` is a custom warp (code and file name) for a background to offer.
+/// Scene (or Effect, for the visualizer: see [`prepare_effect`]); `warp` is a custom
+/// warp (code and file name) for a background to offer.
 pub fn prepare(
     code: &str,
     file: &str,
@@ -262,6 +348,7 @@ pub fn kind_of(src: &str) -> Result<Kind, String> {
         ("warp", Kind::Warp),
         ("scene", Kind::Scene),
         ("visualizer", Kind::Visualizer),
+        ("effect", Kind::Effect),
     ]
     .into_iter()
     .filter(|(name, _)| defines(&code, name))
@@ -271,11 +358,15 @@ pub fn kind_of(src: &str) -> Result<Kind, String> {
         [kind] => Ok(*kind),
         [] => Err(
             "It needs a `fn visualizer(uv: vec2<f32>, t: f32) -> vec4<f32>`, a \
-             `fn scene(uv: vec2<f32>, t: f32) -> vec3<f32>` or a \
-             `fn warp(q: vec2<f32>, t: f32) -> vec2<f32>`."
+             `fn scene(uv: vec2<f32>, t: f32) -> vec3<f32>`, a \
+             `fn warp(q: vec2<f32>, t: f32) -> vec2<f32>` or a \
+             `fn effect(uv: vec2<f32>, t: f32) -> vec4<f32>`."
                 .into(),
         ),
-        _ => Err("It defines more than one of `warp`, `scene` and `visualizer`; keep one.".into()),
+        _ => Err(
+            "It defines more than one of `warp`, `scene`, `visualizer` and `effect`; keep one."
+                .into(),
+        ),
     }
 }
 
@@ -293,41 +384,11 @@ pub fn validate(source: &str, file: &str) -> Result<(), String> {
     .map_err(|e| e.emit_to_string_with_path(source, file))
 }
 
-/// Read and check one file. A warp is checked as Album art's animation. The kind
-/// is known whenever the file says which function it defines, even if it
-/// doesn't compile.
-fn load(path: &Path, name: &str) -> (Option<Kind>, Option<Arc<str>>, Result<Prepared, String>) {
-    let code = match std::fs::read_to_string(path) {
-        Ok(code) => code,
-        Err(e) => return (None, None, Err(format!("Couldn't read it: {e}."))),
-    };
-    let kind = match kind_of(&code) {
-        Ok(kind) => kind,
-        Err(e) => return (None, Some(code.into()), Err(e)),
-    };
-    let file = path
-        .file_name()
-        .map_or_else(String::new, |n| n.to_string_lossy().into_owned());
-    let state = if builtin(name).is_some() {
-        Err(format!(
-            "\"{name}\" is the name of a built-in; rename the file to use it."
-        ))
-    } else {
-        match kind {
-            Kind::Warp => {
-                let base = builtin(ALBUM_ART).map_or("", |b| b.source);
-                prepare(base, "album-art.wgsl", Kind::Scene, Some((&code, &file)))
-            }
-            kind => prepare(&code, &file, kind, None),
-        }
-    };
-    (Some(kind), Some(code.into()), state)
-}
-
 /// A shader: built in, or a file.
 #[derive(Clone, Debug)]
 pub struct Entry {
-    /// The file name without `.wgsl` (or a built-in's name).
+    /// The file name without `.wgsl` (or a built-in's name). A file whose name another has
+    /// (see [`named_files`]) goes by where it is in the folder: `effects/glow`.
     pub name: String,
     /// What the settings show ("Bars", or the file name).
     pub label: String,
@@ -338,16 +399,118 @@ pub struct Entry {
     pub kind: Option<Kind>,
     /// The file's code (for building a background with it as the animation).
     code: Option<Arc<str>>,
-    /// The shader, or why it can't be used. A warp's is Album art with it.
+    /// The shader, or why it can't be used. A warp's is Album art with it; an
+    /// effect's is the one for the visualizer.
     pub state: Result<Prepared, String>,
+    /// An effect's for the background.
+    background: Option<Result<Prepared, String>>,
+    /// The one place an effect is for (its `@for` line).
+    pub only: Option<settings::Over>,
 }
 
 impl Entry {
-    /// Whether it belongs in the background list (`true`) or the visualizer list.
+    /// A file's, read and checked. One whose name another file has goes by where it
+    /// is, with that as its error.
+    fn load(file: File) -> Self {
+        let mut entry = Self {
+            label: file.name.clone(),
+            name: file.name,
+            builtin: false,
+            path: Some(file.path),
+            modified: file.modified,
+            kind: None,
+            code: None,
+            state: Err(String::new()),
+            background: None,
+            only: None,
+        };
+        entry.state = entry.read(&file.shown);
+        if let Some(e) = file.clash {
+            entry.background = entry.background.map(|_| Err(e.clone()));
+            entry.state = Err(e);
+        }
+        entry
+    }
+
+    /// Read its file and check it (`file`: where it is in the folder, for messages),
+    /// keeping what's found on the way: its kind (whenever the file says which
+    /// function it defines, even if it doesn't compile), its code, and for an effect,
+    /// its `@for` and the shader for the background. Returns the shader (an effect's
+    /// for the visualizer; a warp's is Album art with it), or why it can't be used.
+    fn read(&mut self, file: &str) -> Result<Prepared, String> {
+        let path = self.path.as_deref().ok_or("It's built in.")?;
+        let code = std::fs::read_to_string(path).map_err(|e| format!("Couldn't read it: {e}."))?;
+        self.code = Some(code.as_str().into());
+        let kind = kind_of(&code)?;
+        self.kind = Some(kind);
+        if builtin(&self.name).is_some() {
+            let name = &self.name;
+            return Err(format!(
+                "\"{name}\" is the name of a built-in; rename the file to use it."
+            ));
+        }
+        // (A mistake in the `@` lines shows when it's prepared.)
+        let only = settings::parse(&code, file).ok().and_then(|d| d.only);
+        if only.is_some() && kind != Kind::Effect {
+            return Err(format!(
+                "{file}: `@for` is for effects (`fn effect`); leave it out here."
+            ));
+        }
+        match kind {
+            Kind::Warp => {
+                let base = builtin(ALBUM_ART).map_or("", |b| b.source);
+                prepare(base, "album-art.wgsl", Kind::Scene, Some((&code, file)))
+            }
+            Kind::Effect => {
+                self.only = only;
+                let over = |background: bool| match only {
+                    Some(o) if o.is_background() != background => Err(format!(
+                        "{file} is only for the {}: its `@for` line says so.",
+                        o.name()
+                    )),
+                    _ => prepare_effect(&code, file, background),
+                };
+                self.background = Some(over(true));
+                over(false)
+            }
+            kind => prepare(&code, file, kind, None),
+        }
+    }
+
+    /// Whether it belongs in the background styles (`true`) or the visualizer ones.
     /// Files of unknown kind show in both, with their error; warps show in the
-    /// background list (they're picked inside Album art and Ambient).
+    /// background list (they're picked inside Album art and Ambient); effects in
+    /// neither (they have lists of their own).
     pub fn fits(&self, background: bool) -> bool {
-        self.kind.is_none_or(|k| k.is_background() == background)
+        self.kind
+            .is_none_or(|k| k != Kind::Effect && k.is_background() == background)
+    }
+
+    /// Whether it's an effect to offer over the background (or the visualizer): where
+    /// its `@for` line says, and without one, where it works. One that works nowhere
+    /// is offered in both, so its error can be seen.
+    pub fn offered(&self, background: bool) -> bool {
+        if self.kind != Some(Kind::Effect) {
+            return false;
+        }
+        if let Some(only) = self.only {
+            return only.is_background() == background;
+        }
+        let works = |b| self.effect(b).is_some_and(Result::is_ok);
+        works(background) || !works(!background)
+    }
+
+    /// An effect, for the background or the visualizer, or why it can't be used
+    /// there. `None` for anything else.
+    pub fn effect(&self, background: bool) -> Option<&Result<Prepared, String>> {
+        if self.kind != Some(Kind::Effect) {
+            return None;
+        }
+        if background {
+            self.background.as_ref()
+        } else {
+            Some(&self.state)
+        }
     }
 }
 
@@ -393,6 +556,8 @@ fn builtin_entries() -> Vec<Entry> {
             kind: Some(b.kind),
             code: Some(b.source.into()),
             state: state.clone(),
+            background: None,
+            only: None,
         })
         .collect()
 }
@@ -426,6 +591,23 @@ impl Library {
         self.get(name)
             .filter(|e| e.kind == Some(kind))
             .and_then(|e| e.state.as_ref().ok())
+    }
+
+    /// The code of one of the user's shaders (a file), by name.
+    pub fn code_of(&self, name: &str) -> Option<String> {
+        let file = self.entries.iter().find(|e| !e.builtin && e.name == name)?;
+        file.code.as_deref().map(str::to_string)
+    }
+
+    /// Every effect file, working or not, by name.
+    pub fn effects(&self) -> impl Iterator<Item = &Entry> {
+        self.entries.iter().filter(|e| e.kind == Some(Kind::Effect))
+    }
+
+    /// Effect `name`, for the background or the visualizer, or why it can't be used
+    /// there; `None` if there's no such effect.
+    pub fn effect(&self, name: &str, background: bool) -> Option<&Result<Prepared, String>> {
+        self.get(name)?.effect(background)
     }
 
     /// The custom warps that work, for the backgrounds that offer them.
@@ -471,6 +653,12 @@ impl Library {
         {
             return false;
         }
+        self.refresh_now(now)
+    }
+
+    /// Look at the folder now (something was just put in it), whenever it was last
+    /// looked at. Returns whether anything changed.
+    pub fn refresh_now(&mut self, now: Instant) -> bool {
         self.last_scan = Some(now);
         self.rescan()
     }
@@ -485,45 +673,84 @@ impl Library {
                 eprintln!("undavi: couldn't add the example shaders: {e}");
             }
         }
-        let mut files: Vec<(String, PathBuf, Option<SystemTime>)> = std::fs::read_dir(dir)
-            .into_iter()
-            .flatten()
-            .flatten()
-            .map(|e| e.path())
-            .filter(|p| p.extension().is_some_and(|x| x == "wgsl"))
-            .filter_map(|p| {
-                let name = p.file_stem()?.to_string_lossy().into_owned();
-                let modified = std::fs::metadata(&p).and_then(|m| m.modified()).ok();
-                Some((name, p, modified))
-            })
-            .collect();
-        files.sort_by(|a, b| a.0.cmp(&b.0));
-
+        let files = named_files(dir);
         let old_files: Vec<&Entry> = self.entries.iter().filter(|e| !e.builtin).collect();
         let mut changed = files.len() != old_files.len();
         let mut entries = builtin_entries();
-        for (name, path, modified) in files {
-            match old_files.iter().find(|e| e.path.as_ref() == Some(&path)) {
-                Some(old) if old.modified == modified => entries.push((*old).clone()),
+        for f in files {
+            let same = |e: &&&Entry| e.path.as_ref() == Some(&f.path) && e.name == f.name;
+            // (One whose name is another's says which, and that can change by itself.)
+            let as_was = |old: &Entry| {
+                old.modified == f.modified
+                    && (f.clash.is_none() || old.state.as_ref().err() == f.clash.as_ref())
+            };
+            match old_files.iter().find(same) {
+                Some(old) if as_was(old) => entries.push((*old).clone()),
                 _ => {
                     changed = true;
-                    let (kind, code, state) = load(&path, &name);
-                    entries.push(Entry {
-                        label: name.clone(),
-                        name,
-                        builtin: false,
-                        path: Some(path),
-                        modified,
-                        kind,
-                        code,
-                        state,
-                    });
+                    entries.push(Entry::load(f));
                 }
             }
         }
         self.entries = entries;
         changed
     }
+}
+
+/// A shader file in the folder.
+struct File {
+    /// Its name without `.wgsl`; for one whose name another file has, where it is in the
+    /// folder (`effects/glow`), which no name can be.
+    name: String,
+    /// Where it is in the folder (`effects/glow.wgsl`), for messages.
+    shown: String,
+    /// Why it isn't used, when another file with its name is.
+    clash: Option<String>,
+    path: PathBuf,
+    modified: Option<SystemTime>,
+}
+
+/// The `.wgsl` files in the shaders folder and the folders in it, by name. Each name
+/// is one file's: the one nearest the top of the folder (then the first by where it
+/// is) has it.
+fn named_files(dir: &Path) -> Vec<File> {
+    let mut files: Vec<File> = crate::folders::files(dir, &["wgsl"])
+        .into_iter()
+        .filter_map(|(path, modified)| {
+            let name = path.file_stem()?.to_string_lossy().into_owned();
+            let inside = path.strip_prefix(dir).unwrap_or(&path);
+            let shown = (inside.iter())
+                .map(|part| part.to_string_lossy())
+                .collect::<Vec<_>>()
+                .join("/");
+            Some(File {
+                name,
+                shown,
+                clash: None,
+                path,
+                modified,
+            })
+        })
+        .collect();
+    files.sort_by_cached_key(|f| (f.shown.matches('/').count(), f.shown.clone()));
+    let mut used: HashMap<String, String> = HashMap::new();
+    for f in &mut files {
+        match used.get(&f.name) {
+            Some(other) => {
+                f.clash = Some(format!(
+                    "{} has the same name as {other}, which is the one used: rename one of \
+                     them to use this one.",
+                    f.shown
+                ));
+                f.name = f.shown.trim_end_matches(".wgsl").to_string();
+            }
+            None => {
+                used.insert(f.name.clone(), f.shown.clone());
+            }
+        }
+    }
+    files.sort_by(|a, b| a.name.cmp(&b.name));
+    files
 }
 
 /// Create the shaders folder (with the examples, if it has no shaders yet) and
@@ -545,13 +772,10 @@ pub fn prepare_folder() -> Result<PathBuf, String> {
 pub fn copy_builtin(name: &str) -> Result<PathBuf, String> {
     let b = builtin(name).ok_or_else(|| format!("{name} isn't a built-in shader"))?;
     let dir = prepare_folder()?;
-    let free = (1..100)
-        .map(|n| match n {
-            1 => dir.join(format!("{name}-copy.wgsl")),
-            n => dir.join(format!("{name}-copy-{n}.wgsl")),
-        })
-        .find(|p| !p.exists())
-        .ok_or("too many copies already")?;
+    let copy = crate::folders::numbered(&format!("{name}-copy"), "-", |n| {
+        !dir.join(format!("{n}.wgsl")).exists()
+    });
+    let free = dir.join(format!("{copy}.wgsl"));
     // Tests never write to the user's config.
     if !cfg!(test) {
         std::fs::write(&free, b.source).map_err(|e| format!("{}: {e}", free.display()))?;
@@ -669,7 +893,8 @@ impl Audio {
 mod tests {
     use super::*;
 
-    /// Prepare a file the way the library does.
+    /// Prepare a file the way the library does. (An effect for the visualizer; see
+    /// `effects_work_where_they_can`.)
     fn check(code: &str, file: &str) -> Result<Prepared, String> {
         match kind_of(code)? {
             Kind::Warp => prepare(
@@ -680,6 +905,114 @@ mod tests {
             ),
             kind => prepare(code, file, kind, None),
         }
+    }
+
+    fn example(name: &str) -> &'static str {
+        EXAMPLES.iter().find(|(n, _)| *n == name).unwrap().1
+    }
+
+    #[test]
+    fn effects_work_where_they_can() {
+        // Only what every place has: both.
+        for name in ["particles.wgsl", "chromatic.wgsl"] {
+            let code = example(name);
+            assert_eq!(kind_of(code), Ok(Kind::Effect));
+            for background in [false, true] {
+                prepare_effect(code, name, background)
+                    .unwrap_or_else(|e| panic!("{name} ({background}): {e}"));
+            }
+        }
+        // The visualizer's own helpers: only there, and the background says why.
+        let code = example("embers.wgsl");
+        prepare_effect(code, "embers.wgsl", false).unwrap();
+        let err = prepare_effect(code, "embers.wgsl", true).unwrap_err();
+        assert!(err.contains("spectrum"), "{err}");
+        // Each example says where it's for, but Chromatic, which is for both.
+        let only = |name| settings::parse(example(name), name).unwrap().only;
+        assert_eq!(only("particles.wgsl"), Some(settings::Over::Background));
+        assert_eq!(only("embers.wgsl"), Some(settings::Over::Visualizer));
+        assert_eq!(only("chromatic.wgsl"), None);
+
+        // What every effect gets, and its settings.
+        let p = prepare_effect(example("particles.wgsl"), "particles.wgsl", true).unwrap();
+        assert!(p.decls.items.iter().any(|d| d.id == "amount"));
+        let plain = "fn effect(uv: vec2<f32>, t: f32) -> vec4<f32> {
+            return image(uv + texel()) * (1.0 + beat());
+        }";
+        for background in [false, true] {
+            prepare_effect(plain, "plain.wgsl", background).unwrap();
+        }
+        // A file can't be two kinds.
+        let both = "fn effect(uv: vec2<f32>, t: f32) -> vec4<f32> { return vec4<f32>(0.0); }
+            fn warp(q: vec2<f32>, t: f32) -> vec2<f32> { return q; }";
+        assert!(kind_of(both).is_err());
+    }
+
+    #[test]
+    fn effects_have_lists_of_their_own() {
+        let dir = std::env::temp_dir().join(format!("undavi effects {}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for name in ["particles.wgsl", "embers.wgsl", "chromatic.wgsl"] {
+            std::fs::write(dir.join(name), example(name)).unwrap();
+        }
+        let write = |name: &str, code: &str| std::fs::write(dir.join(name), code).unwrap();
+        let fx = "fn effect(uv: vec2<f32>, t: f32) -> vec4<f32>";
+        // Without `@for`: where it works, or both while it works nowhere.
+        write(
+            "swell.wgsl",
+            &format!("{fx} {{ return image(uv) * swell(); }}"),
+        );
+        write("typo.wgsl", &format!("{fx} {{ return nope; }}"));
+        // With it: there, even with a mistake.
+        write(
+            "fixme.wgsl",
+            &format!("// @for background\n{fx} {{ return nope; }}"),
+        );
+        // Only effects have places.
+        write(
+            "lost.wgsl",
+            "// @for visualizer\nfn warp(q: vec2<f32>, t: f32) -> vec2<f32> { return q; }",
+        );
+        let mut lib = Library::new(Some(dir.clone()));
+        assert!(lib.rescan());
+        let names: Vec<&str> = lib.effects().map(|e| e.name.as_str()).collect();
+        assert_eq!(
+            names,
+            ["chromatic", "embers", "fixme", "particles", "swell", "typo"]
+        );
+        for e in lib.effects() {
+            assert!(!e.fits(false) && !e.fits(true), "{}: not a style", e.name);
+        }
+        let offered = |background| -> Vec<&str> {
+            let fx = lib.effects().filter(|e| e.offered(background));
+            fx.map(|e| e.name.as_str()).collect()
+        };
+        assert_eq!(offered(false), ["chromatic", "embers", "typo"]);
+        assert_eq!(
+            offered(true),
+            ["chromatic", "fixme", "particles", "swell", "typo"]
+        );
+        assert!(lib.effect("particles", true).unwrap().is_ok());
+        let err = lib
+            .effect("particles", false)
+            .unwrap()
+            .as_ref()
+            .unwrap_err();
+        assert!(err.contains("only for the background"), "{err}");
+        assert!(lib.effect("embers", false).unwrap().is_ok());
+        assert!(lib.effect("embers", true).unwrap().is_err());
+        assert!(lib.effect("bars", false).is_none());
+        assert!(lib.effect("missing", false).is_none());
+        let lost = lib.get("lost").unwrap();
+        assert!(
+            lost.state
+                .as_ref()
+                .unwrap_err()
+                .contains("`@for` is for effects")
+        );
+        assert!(!lost.offered(false) && !lost.offered(true));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -899,6 +1232,84 @@ mod tests {
         std::fs::remove_file(&file).unwrap();
         assert!(lib.rescan());
         assert_eq!(lib.entries.len(), BUILTINS.len());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shaders_can_be_in_folders_and_a_name_is_one_files() {
+        let dir =
+            std::env::temp_dir().join(format!("undavi-shader-folders-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let write = |name: &str, code: &str| {
+            let path = dir.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, code).unwrap();
+        };
+        let fx = "fn effect(uv: vec2<f32>, t: f32) -> vec4<f32> { return image(uv); }";
+        write("effects/glow.wgsl", fx);
+        write("effects/soft/haze.wgsl", fx);
+        write("mine/orbit.wgsl", example("orbit.wgsl"));
+        let mut lib = Library::new(Some(dir.clone()));
+        assert!(lib.rescan());
+        let names: Vec<&str> = lib.effects().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["glow", "haze"]);
+        assert!(lib.effect("haze", true).unwrap().is_ok());
+        assert!(lib.prepared("orbit", Kind::Visualizer).is_some());
+
+        // The same name higher up: that one's used, and the other says why it isn't.
+        write("glow.wgsl", fx);
+        assert!(lib.rescan());
+        let names: Vec<&str> = lib.effects().map(|e| e.name.as_str()).collect();
+        assert_eq!(names, ["effects/glow", "glow", "haze"]);
+        assert!(lib.effect("glow", false).unwrap().is_ok());
+        for background in [false, true] {
+            let e = lib.effect("effects/glow", background).unwrap();
+            let e = e.as_ref().unwrap_err();
+            assert!(
+                e.contains("effects/glow.wgsl has the same name as glow.wgsl"),
+                "{e}"
+            );
+        }
+        // A third: it says which one is used, as that changes.
+        write("more/glow.wgsl", fx);
+        assert!(lib.rescan());
+        let says = |lib: &Library| {
+            let e = lib.get("more/glow").unwrap().state.as_ref().unwrap_err();
+            e.split(", which").next().unwrap().to_string()
+        };
+        assert_eq!(says(&lib), "more/glow.wgsl has the same name as glow.wgsl");
+        std::fs::remove_file(dir.join("glow.wgsl")).unwrap();
+        assert!(lib.rescan());
+        assert!(lib.effect("glow", false).unwrap().is_ok());
+        assert!(lib.get("effects/glow").is_none());
+        assert_eq!(
+            says(&lib),
+            "more/glow.wgsl has the same name as effects/glow.wgsl"
+        );
+        assert!(!lib.rescan(), "and then it stays as it is");
+        std::fs::remove_file(dir.join("more/glow.wgsl")).unwrap();
+        // Messages say where a file is.
+        write(
+            "mine/broken.wgsl",
+            "fn scene(uv: vec2<f32>, t: f32) -> vec3<f32> { nope }",
+        );
+        assert!(lib.rescan());
+        let e = lib.get("broken").unwrap().state.as_ref().unwrap_err();
+        assert!(e.contains("mine/broken.wgsl:1:"), "{e}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn looking_now_doesnt_hold_off_the_next_look() {
+        let dir = std::env::temp_dir().join(format!("undavi-look-now-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut lib = Library::new(Some(dir.clone()));
+        let now = Instant::now();
+        assert!(!lib.refresh_now(now));
+        assert!(!lib.refresh(now), "once a second at most");
+        std::fs::write(dir.join("mine.wgsl"), example("plasma.wgsl")).unwrap();
+        assert!(lib.refresh(now + RESCAN), "a second later, it looks again");
         let _ = std::fs::remove_dir_all(&dir);
     }
 

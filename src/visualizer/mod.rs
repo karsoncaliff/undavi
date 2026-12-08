@@ -112,6 +112,8 @@ pub struct Visualizer<'a> {
     pub accent: [u8; 3],
     /// Seconds of music played.
     pub time: f32,
+    /// The shader effects over it, in order.
+    pub effects: Vec<crate::effects::Pass>,
 }
 
 /// One color, or every stop the same.
@@ -269,6 +271,7 @@ impl iced::widget::shader::Program<Message> for Visualizer<'_> {
             settings: self.settings.pack(),
             cover: self.cover.cloned(),
             shader: self.shader.compiled.clone(),
+            effects: self.effects.clone(),
         }
     }
 }
@@ -652,6 +655,7 @@ mod tests {
             colors: [[0; 3]; 4],
             accent: [0; 3],
             time: 3.0,
+            effects: Vec::new(),
         };
         let u = vis.uniforms(800.0, 400.0);
         assert_eq!(&u[0..3], &[800.0, 400.0, 3.0]);

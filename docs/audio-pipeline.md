@@ -41,6 +41,17 @@ cpal ─▶ Capture ─▶ ring buffer ─▶ Analyzer ─▶ Gate ─▶ Proces
   the Start menu (`audio::windows::player_names`). An app with exactly that name is
   it; if there is none, the names are compared the same way as on Linux.
   When the target isn't playing, the stage says "Waiting for …" after 1.5 s.
+- **A song from a file** (`audio::file`) is played rather than recorded: symphonia
+  decodes it (mp3, FLAC, WAV, Ogg Vorbis) on a thread of its own (`undavi-file`) into
+  about half a second of left/right pairs, and the default output plays them, at the
+  file's own rate where the output takes it (the system resamples; else it's resampled
+  here, linearly). What the output plays goes into the ring buffer below as it's
+  played, at its volume (the bars show what's heard, as with a recording), in step
+  with what's heard. Its tags are the track (the front cover, or the first picture),
+  and `media::Media` hands it the playback bar's commands, keeping the volume for the
+  next song. A seek asks the decoder,
+  which jumps there (to the exact frame), and the output drops what it had queued and
+  plays silence meanwhile. At the end it stops, or with repeat on, starts again.
 - **Format.** The device's default config. `i16`, `i32` and `f32` samples are
   converted to `f32` in -1.0..=1.0.
 - **Channels.** Every frame is folded to a left/right pair: mono is copied to both
@@ -51,7 +62,8 @@ cpal ─▶ Capture ─▶ ring buffer ─▶ Analyzer ─▶ Gate ─▶ Proces
 - **Errors.** Xruns, refused real-time scheduling and "rerouted to the new default
   device" leave the stream running. Anything else marks it dead, and the app
   reopens it: first after 500 ms, then every 2 s. A stream that delivers nothing
-  for 5 s while the player says it's playing is reopened quietly. The
+  for 5 s while the player says it's playing is reopened quietly (not a song from a
+  file: that would start it over). The
   "Reconnecting" message only appears after 1.5 s, so quick recoveries don't flash.
 
 ## 2. Analysis (`audio::Analyzer`)

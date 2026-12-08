@@ -375,13 +375,29 @@ impl<M> canvas::Program<M> for LyricsView<'_, M> {
             ..canvas::Text::default()
         };
 
+        let row_h = self.row_height();
         for (i, item) in laid.items.iter().enumerate() {
             let top = item.y - scroll;
             if top > h || top + item.height < 0.0 {
                 continue;
             }
             let mid = top + item.height / 2.0;
-            let edge = smoothstep(0.0, fade, mid) * smoothstep(0.0, fade, h - mid);
+            // Lines fade out toward the top and bottom. In the tall column, each row of a
+            // line by where it is, so one that runs past an edge fades out row by row
+            // rather than being cut off; the strip fades whole lines (the one being sung
+            // is never dimmed there).
+            let edge_at = |row_y: f32| {
+                let at = match self.placement {
+                    Placement::Column => top + row_y + row_h / 2.0,
+                    Placement::Strip => mid,
+                };
+                smoothstep(0.0, fade, at) * smoothstep(0.0, fade, h - at)
+            };
+            // (The most any row of it shows.)
+            let rows = (item.height / row_h).round().max(1.0) as usize;
+            let edge = (0..rows)
+                .map(|r| edge_at(r as f32 * row_h))
+                .fold(0.0, f32::max);
             if edge <= 0.01 {
                 continue;
             }
@@ -395,7 +411,7 @@ impl<M> canvas::Program<M> for LyricsView<'_, M> {
             match self.lyrics {
                 Lyrics::Plain { .. } => {
                     for &(k, x, y, _) in &item.words {
-                        let a = 0.7 * edge;
+                        let a = 0.7 * edge_at(y);
                         frame.fill_text(text(
                             item.plain[k].trim(),
                             Point::new(x, top + y),
@@ -408,6 +424,7 @@ impl<M> canvas::Program<M> for LyricsView<'_, M> {
                         let lit = self.activeness(i);
                         let mut pieces: Vec<Piece<'_>> = Vec::new();
                         for &(k, x, y, ww) in &item.words {
+                            let edge = edge_at(y);
                             let word = &line.words[k];
                             let (p, end) = self.word_fill(line, word);
                             let label = word.text.trim();

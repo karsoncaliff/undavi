@@ -12,12 +12,37 @@ match, or compositors and docks show a generic icon.
 | `target/release/undavi` | `bin/undavi` |
 | `packaging/linux/undavi.desktop` | `share/applications/undavi.desktop` |
 | `packaging/linux/undavi.metainfo.xml` | `share/metainfo/undavi.metainfo.xml` |
+| `packaging/linux/undavi.xml` | `share/mime/packages/undavi.xml` |
 | `assets/icons/linux/hicolor/<size>/apps/undavi.*` | `share/icons/hicolor/<size>/apps/` |
 | `LICENSE`, `NOTICE`, `assets/fonts/OFL-Inter.txt`, `packaging/THIRD-PARTY-LICENSES.txt` | `share/licenses/undavi/` |
 | `assets/icons/ui/LICENSE` | `share/licenses/undavi/Apache-Material-Symbols.txt` |
 
 Fonts, the wordmark and the in-app icon are compiled into the binary, so nothing
 else needs installing.
+
+## File types
+
+Presets (`.usp`) and preset groups (`.ugp`) open with Undavi, which adds them (see
+[Settings](settings.md#sharing-presets)): opening one runs `undavi <file>`.
+
+- **Linux:** `packaging/linux/undavi.xml` declares them for shared-mime-info
+  (`application/x-undavi-preset` and `application/x-undavi-preset-group`, with Undavi's
+  icon), and `undavi.desktop` says Undavi opens them (`MimeType=`, `Exec=undavi %F`).
+  `install.sh` then runs `update-mime-database` and `update-desktop-database`, if
+  there are, unless `DESTDIR` is set: a package manager does that when the package is
+  installed (pacman's hooks do).
+- **Windows:** the installer and `install.ps1` register them for the current user, in
+  `HKCU\Software\Classes`: `Undavi.Preset` and `Undavi.PresetGroup` ("Undavi preset", "Undavi
+  preset group"), with the program's icon and `"<prefix>\bin\undavi.exe" "%1"` to open
+  them, and `.usp` and `.ugp` pointing to them. Uninstalling takes them out again (the
+  script only those that open its own `undavi.exe`). A program the user picked for
+  either type before stays their pick.
+
+There's only ever one Undavi (`src/instance.rs`): one started while another runs
+hands it its files (or nothing), and that one comes to the front. They meet on a named
+pipe (Windows) or a socket in `$XDG_RUNTIME_DIR` (else the settings folder), named for
+the settings folder. An update's restart starts the new one with `--replacing`, so it
+waits for the old one to close rather than handing over to it.
 
 ## install.sh
 
@@ -42,7 +67,8 @@ iscc packaging\windows\undavi.iss    # target\installer\undavi-<version>-x86_64-
 
 It installs the same files to the same folder as `install.ps1` below, also for the
 current user and without administrator rights, with a Start menu entry, a desktop
-shortcut if wanted, and an uninstaller of its own (`unins000.exe`). The version comes
+shortcut if wanted, the file types (see [File types](#file-types)), and an uninstaller
+of its own (`unins000.exe`). The version comes
 from `undavi.exe`.
 
 The two kinds of install don't mix: the installer takes over from `install.ps1` (removing
@@ -65,8 +91,8 @@ powershell -ExecutionPolicy Bypass -File install.ps1 -Prefix D:\Undavi -FilesOnl
 | `install.ps1` | `install.ps1`, for uninstalling |
 
 That's in `%LOCALAPPDATA%\Programs\Undavi`, or the `-Prefix`. It also adds a Start menu
-entry, and one under **Installed apps** in the Windows settings; `-FilesOnly` leaves both
-out. Everything is for the current user, without administrator rights. A running
+entry, one under **Installed apps** in the Windows settings, and the file types (see
+[File types](#file-types)); `-FilesOnly` leaves those out. Everything is for the current user, without administrator rights. A running
 `undavi.exe` can't be overwritten, so it's renamed first (`undavi.exe.old-…`) and removed
 by a later install, or the next time Undavi starts.
 
@@ -117,7 +143,8 @@ Installing downloads `undavi-<version>-x86_64-linux.tar.gz` (on Windows,
 whichever kind this copy came from) and its `.sha256` from the repository's own
 releases, over HTTPS only, to `undavi/update` in the cache folder (`~/.cache`,
 `%LOCALAPPDATA%`; removed afterwards), and checks the hash. The new version starts with
-the next launch; the pop-up offers a restart.
+the next launch; the pop-up offers a restart (which starts it with `--replacing`: see
+[File types](#file-types)).
 
 - **Linux:** it then copies the tarball to a private temporary folder, checks that
   copy, unpacks it there and runs its install script (`install.sh` at its root, or

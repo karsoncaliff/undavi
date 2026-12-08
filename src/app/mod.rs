@@ -13,7 +13,7 @@ use crate::settings::{
     self as config, ACCENT_BLUE, Accent, Action, BackgroundSettings, BarsScroll, ColorSettings,
     Combo, ControlSettings, DEFAULT_CUSTOM, DoubleClick, GeneralSettings, LyricsSettings,
     MonitorSettings, NowPlayingSettings, Palette, PlaybackSettings, SectionId, Sections,
-    SilenceMode, Stored, TuningSettings, UpdateSettings,
+    ShaderEffect, SilenceMode, Stored, TuningSettings, UpdateSettings,
 };
 use crate::shaders;
 use crate::shaders::settings::Resolved;
@@ -27,10 +27,12 @@ use iced::widget::image::Handle;
 use iced::{Color, Element, Event, Length, Point, Size, Subscription, Task, mouse, window};
 use settings::{SettingsMessage, SettingsWindow};
 use std::cell::RefCell;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) mod settings;
+mod songs;
 
 /// How long input may stay silent (no samples at all) before bars fall to zero.
 const STALE_AUDIO: Duration = Duration::from_millis(250);
@@ -63,6 +65,13 @@ const FADE_IN: f32 = 0.15;
 const HEADER_ZONE: f32 = 130.0;
 const CONTROLS_ZONE: f32 = 170.0;
 pub(crate) const SPOTLIGHT_WIDTH: f32 = 240.0;
+
+/// A pop-up saying why something didn't happen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Notice {
+    pub title: String,
+    pub body: String,
+}
 
 /// Why there are no bars right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -99,6 +108,12 @@ pub struct App {
     pub(crate) reduced_motion: ReducedMotion,
     pub(crate) sources: Vec<Source>,
     pub(crate) source: Source,
+    /// While a song from a file plays: the source before it, which is the one saved (a
+    /// song isn't, so the next start is back to what was heard before).
+    heard_before: Option<Source>,
+    /// A song from a file whose output went away: its file (the source's id), where it
+    /// was and whether it was playing, to go on from there once it's open again.
+    resume: Option<(String, Duration, bool)>,
     pub(crate) picker_open: bool,
     /// The quick settings, and the settings starred for them (saved).
     pub(crate) quick_open: bool,
@@ -129,6 +144,8 @@ pub struct App {
 
     pub(crate) media: Media,
     pub(crate) track: Option<Track>,
+    /// The song playing, and what its presets changed (see `songs`).
+    song_presets: Option<songs::Playing>,
     pub(crate) unmuted_volume: Option<f64>,
 
     pub(crate) last_frame: Option<Instant>,
@@ -137,6 +154,10 @@ pub struct App {
     pub(crate) started: Instant,
     pub(crate) wave_phase: f32,
     pub(crate) dirty_since: Option<Instant>,
+    /// The presets folder, kept in step with the presets.
+    preset_folder: config::folder::Folder,
+    /// Where exported presets go (`None` in tests).
+    export_to: Option<PathBuf>,
     /// Text in the custom-color hex fields (kept separately so half-typed values survive).
     pub(crate) custom_hex: [String; 3],
 
@@ -173,6 +194,8 @@ pub struct App {
     pub(crate) install: Option<Install>,
     /// The update pop-up and any install in progress.
     pub(crate) update: UpdateState,
+    /// A pop-up saying why something the user asked for didn't happen.
+    pub(crate) notice: Option<Notice>,
 
     /// The signal monitor (in the settings window's Sound section): whether it's on,
     /// which of its parts show (saved) and its history.
@@ -188,6 +211,9 @@ pub struct App {
     /// current after every message (see [`App::refresh_shaders`]).
     pub(crate) vis: Active,
     pub(crate) bg: Active,
+    /// The shader effects over each, in their order.
+    pub(crate) vis_effects: Vec<ActiveEffect>,
+    pub(crate) bg_effects: Vec<ActiveEffect>,
     pub(crate) vis_engine: VisEngine,
     pub(crate) bg_engine: BgEngine,
 
@@ -227,6 +253,49 @@ impl Active {
     }
 }
 
+/// A shader effect in a section's list, as it is now.
+#[derive(Clone, Debug)]
+pub(crate) struct ActiveEffect {
+    pub name: String,
+    /// What it's called on screen (its `@name`, or its file's).
+    pub label: String,
+    pub on: bool,
+    /// Its shader and settings, when it works there.
+    pub shader: Option<(shaders::Prepared, Resolved)>,
+    /// Why it isn't drawn: it doesn't work there, or there's no such file any more.
+    pub problem: Option<String>,
+}
+
+/// The ids of the buttons next to a shader effect (on, earlier, later, remove) and
+/// of "Add an effect": the visualizer's, then the background's.
+pub(crate) const EFFECT_IDS: [[&str; 5]; 2] = [
+    [
+        "vis-fx-on",
+        "vis-fx-earlier",
+        "vis-fx-later",
+        "vis-fx-remove",
+        "vis-fx-add",
+    ],
+    [
+        "bg-fx-on",
+        "bg-fx-earlier",
+        "bg-fx-later",
+        "bg-fx-remove",
+        "bg-fx-add",
+    ],
+];
+
+/// What a button next to a shader effect does to it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EffectChange {
+    /// Turn it on or off.
+    Toggle,
+    /// Move it up the list (it's applied sooner) or down.
+    Earlier,
+    Later,
+    Remove,
+}
+
 /// Where an update stands. Everything but `None` and a hidden `Installing` shows
 /// the update pop-up.
 #[derive(Debug, Clone, PartialEq)]
@@ -261,20 +330,20 @@ impl UpdateState {
     }
 }
 
-/// Run `f` on its own thread and resolve with its result.
-fn background<T: Send + 'static>(
+/// Run `f` on a thread of its own named `name`, and resolve with its result.
+fn on_thread<T: Send + 'static>(
+    name: &str,
     f: impl FnOnce() -> Result<T, String> + Send + 'static,
 ) -> impl std::future::Future<Output = Result<T, String>> {
     let (tx, rx) = iced::futures::channel::oneshot::channel();
     let spawned = std::thread::Builder::new()
-        .name("undavi-update".into())
+        .name(name.into())
         .spawn(move || {
             let _ = tx.send(f());
         });
     async move {
         spawned.map_err(|e| e.to_string())?;
-        rx.await
-            .map_err(|_| "the update thread stopped".to_string())?
+        rx.await.map_err(|_| "its thread stopped".to_string())?
     }
 }
 
@@ -324,6 +393,12 @@ pub enum Message {
     TogglePicker,
     ClosePicker,
     PickSource(usize),
+    /// Pick a song from a file to play, in the system's Open dialog.
+    OpenFile,
+    /// What the Open dialog came to: a song, or none.
+    FileChosen(Result<Option<PathBuf>, String>),
+    /// Close the notice pop-up.
+    CloseNotice,
     /// Open or close the quick settings.
     ToggleQuick,
     /// Put a setting in the quick settings, or take it out (by its id).
@@ -399,15 +474,54 @@ pub enum Message {
     /// Put the settings of the visualizer (or background) in use back to its
     /// defaults.
     ResetShaderValues(bool),
+    /// Add the effect with this name to the visualizer's (`background: false`) or
+    /// the background's shader effects.
+    AddEffect {
+        background: bool,
+        name: String,
+    },
+    /// Change one of them, by its place in the list.
+    ChangeEffect {
+        background: bool,
+        index: usize,
+        change: EffectChange,
+    },
+    /// Change a setting of one of them: its name, the setting's id, the new value.
+    SetEffectValue {
+        background: bool,
+        effect: String,
+        id: String,
+        value: serde_json::Value,
+    },
     /// Copy a built-in shader into the shaders folder, to start a new one from it.
     CopyShader(String),
     /// Open the shaders folder (creating it, with examples, the first time).
     OpenShaderFolder,
+    /// Open the presets folder (creating it).
+    OpenPresetFolder,
+    /// A file dropped on the window: a preset (`.usp`) or a group (`.ugp`) is added.
+    Dropped(PathBuf),
+    /// Undavi was started again (by opening these files, say): they're added, and the
+    /// window comes to the front.
+    StartedAgain(crate::instance::Request),
 }
 
 impl App {
     pub fn new() -> (Self, Task<Message>) {
         let stored = config::load();
+        // (Tests keep presets in memory.)
+        let dir = if cfg!(test) {
+            None
+        } else {
+            config::folder::dir()
+        };
+        let preset_folder = config::folder::Folder::new(dir, &stored.sections);
+        // Presets from before they were files: into the folder they go.
+        let presets = (SectionId::ALL.iter()).flat_map(|&id| stored.sections.get(id).presets());
+        let unfiled = preset_folder.dir().is_some()
+            && (presets.map(|p| &p.file))
+                .chain(stored.sections.groups.iter().map(|g| &g.file))
+                .any(Option::is_none);
         let host = cpal::default_host();
         let sources = list_sources(&host);
         let system = Source::system(&host);
@@ -423,6 +537,8 @@ impl App {
             host,
             sources,
             source: system,
+            heard_before: None,
+            resume: None,
             picker_open: false,
             quick_open: false,
             favorites: stored.favorites,
@@ -443,12 +559,19 @@ impl App {
             meter: Meter::default(),
             media: Media::start(),
             track: None,
+            song_presets: None,
             unmuted_volume: None,
             last_frame: None,
             now,
             started: now,
             wave_phase: 0.0,
-            dirty_since: None,
+            dirty_since: unfiled.then_some(now),
+            preset_folder,
+            export_to: if cfg!(test) {
+                None
+            } else {
+                dirs::download_dir().or_else(dirs::home_dir)
+            },
             custom_hex,
             art_loader: ArtLoader::start(),
             lyrics_loader: LyricsLoader::start(),
@@ -469,6 +592,7 @@ impl App {
             updates: stored.updates,
             install: None,
             update: UpdateState::None,
+            notice: None,
             monitor_open: false,
             monitor_sections: stored.monitor,
             monitor: Monitor::default(),
@@ -481,6 +605,8 @@ impl App {
             shader_audio: shaders::Audio::default(),
             vis: Active::builtin(shaders::BARS, shaders::Kind::Visualizer),
             bg: Active::builtin(shaders::ALBUM_ART, shaders::Kind::Scene),
+            vis_effects: Vec::new(),
+            bg_effects: Vec::new(),
             vis_engine: VisEngine::default(),
             bg_engine: BgEngine::read(
                 &Active::builtin(shaders::ALBUM_ART, shaders::Kind::Scene).resolved,
@@ -518,14 +644,18 @@ impl App {
         let check = if app.platform.updates && app.updates.check && !cfg!(test) {
             let unstable = app.updates.unstable;
             Task::perform(
-                background(move || update::check(unstable)),
+                on_thread("undavi-update", move || update::check(unstable)),
                 Message::UpdateChecked,
             )
         } else {
             Task::none()
         };
         app.refresh_shaders();
-        (app, Task::batch([task, check]))
+        // What it was started with: preset and group files to add.
+        let opened: Vec<Task<Message>> = (crate::instance::opened_with().iter())
+            .map(|file| app.dropped(file))
+            .collect();
+        (app, Task::batch([task, check, Task::batch(opened)]))
     }
 
     /// Handle the update pop-up and the install behind it.
@@ -651,7 +781,9 @@ impl App {
             return Task::none();
         }
         Task::perform(
-            background(move || update::install(&release, &prefix).map(|()| release.version)),
+            on_thread("undavi-update", move || {
+                update::install(&release, &prefix).map(|()| release.version)
+            }),
             Message::UpdateInstalled,
         )
     }
@@ -674,6 +806,7 @@ impl App {
         Subscription::batch([
             clock,
             keyboard::listen().map(Message::Key),
+            Subscription::run(crate::instance::requests).map(Message::StartedAgain),
             iced::event::listen_with(|event, _status, _window| {
                 let p = match event {
                     Event::Mouse(mouse::Event::CursorMoved { position }) => {
@@ -684,6 +817,9 @@ impl App {
                     Event::Mouse(mouse::Event::WheelScrolled { .. }) => Pointer::Activity,
                     Event::Window(window::Event::Resized(size)) => Pointer::Resized(size),
                     Event::Window(window::Event::Opened { size, .. }) => Pointer::Resized(size),
+                    Event::Window(window::Event::FileDropped(path)) => {
+                        return Some(Message::Dropped(path));
+                    }
                     _ => return None,
                 };
                 Some(Message::Pointer(p))
@@ -695,20 +831,9 @@ impl App {
     /// from [`App::keep_audio_alive`].
     fn open_source(&mut self, source: Source) {
         self.capture = None; // stop the old stream first
-        self.media.set_target(match source.kind {
-            SourceKind::App => MediaTarget::App(source.id.clone()),
-            _ => MediaTarget::Any,
-        });
+        self.media.set_file(None);
         match Capture::start(&self.host, &source) {
-            Ok(c) => {
-                if self.reconnecting {
-                    eprintln!("undavi: reconnected to {}", source.label);
-                }
-                self.capture = Some(c);
-                self.audio_error = None;
-                self.audio_down_since = None;
-                self.reconnecting = false;
-            }
+            Ok(c) => self.use_capture(source, c),
             Err(e) => {
                 let message = format!("Couldn't open {}: {e}", source.label);
                 // Retries repeat the same failure; log it once.
@@ -718,7 +843,65 @@ impl App {
                 self.audio_error = Some(message);
                 self.audio_down_since.get_or_insert(self.now);
                 self.next_audio_retry = self.now + AUDIO_RETRY;
+                self.set_source(source);
             }
+        }
+    }
+
+    /// Show what `capture` records (or plays: a song from a file is the track then, and
+    /// the playback bar works it). A song opened again after its output went away goes
+    /// on where it was.
+    fn use_capture(&mut self, source: Source, capture: Capture) {
+        if self.reconnecting {
+            eprintln!("undavi: reconnected to {}", source.label);
+        }
+        let file = capture.file();
+        if let (Some(file), Some((id, at, playing))) = (&file, self.resume.take())
+            && id == source.id
+        {
+            file.command(&Command::SeekTo(at));
+            if !playing {
+                file.command(&Command::PlayPause);
+            }
+        }
+        self.media.set_file(file);
+        self.capture = Some(capture);
+        self.audio_error = None;
+        self.audio_down_since = None;
+        self.reconnecting = false;
+        self.set_source(source);
+    }
+
+    /// The source the settings file keeps: none for System Audio (the default), and for
+    /// a song from a file, the source before it.
+    fn saved_source(&self) -> Option<Source> {
+        Some(self.heard_before.as_ref().unwrap_or(&self.source))
+            .filter(|s| !matches!(s.kind, SourceKind::SystemOutput | SourceKind::File))
+            .cloned()
+    }
+
+    /// Show a pop-up saying what went wrong, with the keyboard focus on its button
+    /// when the keyboard is in use.
+    fn show_notice(&mut self, title: &str, body: String) {
+        self.notice = Some(Notice {
+            title: title.into(),
+            body,
+        });
+        if self.focus.is_some() {
+            self.focus = Some(FocusId::Named("notice-ok"));
+        }
+    }
+
+    /// Make `source` the one picked (whether or not it opened).
+    fn set_source(&mut self, source: Source) {
+        self.media.set_target(match source.kind {
+            SourceKind::App => MediaTarget::App(source.id.clone()),
+            _ => MediaTarget::Any,
+        });
+        match (self.source.kind, source.kind) {
+            (SourceKind::File, SourceKind::File) => {}
+            (_, SourceKind::File) => self.heard_before = Some(self.source.clone()),
+            _ => self.heard_before = None,
         }
         self.source = source;
     }
@@ -727,6 +910,11 @@ impl App {
     /// stalls, or couldn't be opened in the first place.
     fn keep_audio_alive(&mut self, now: Instant) {
         if self.capture.as_ref().is_some_and(Capture::is_dead) {
+            // A song from a file goes on where it was, once it's open again.
+            if let Some(file) = self.capture.as_ref().and_then(Capture::file) {
+                let track = file.track(now);
+                self.resume = Some((self.source.id.clone(), track.position, track.playing));
+            }
             self.capture = None;
             self.reconnecting = true;
             self.audio_down_since = Some(now);
@@ -736,12 +924,7 @@ impl App {
             return;
         }
         let playing = self.track.as_ref().is_some_and(|n| n.playing);
-        // App captures are silent whenever the app is; that's not a stall.
-        let device = self
-            .capture
-            .as_ref()
-            .is_some_and(|c| c.app_streams().is_none());
-        let stalled = device
+        let stalled = self.capture.as_ref().is_some_and(Capture::can_stall)
             && playing
             && self
                 .last_audio
@@ -804,26 +987,44 @@ impl App {
         self.dirty_since.get_or_insert(self.now);
     }
 
+    /// Take the presets and groups from the folder again.
+    fn reload_presets(&mut self) {
+        let found = self.preset_folder.read();
+        self.sections.reload(found);
+        self.preset_folder.track(&self.sections);
+        self.settings.confirm_delete = None;
+        self.settle_presets();
+    }
+
     fn save(&mut self) {
+        // The presets' files first: a preset whose file can't be written is then
+        // kept in the settings file.
+        self.preset_folder.sync(&mut self.sections);
         config::save(&Stored {
             version: config::CONFIG_VERSION,
-            sections: self.sections.clone(),
+            sections: self.saved_sections(),
             updates: self.updates.clone(),
             monitor: self.monitor_sections.clone(),
             favorites: self.favorites.clone(),
-            // System Audio is the default; only remember other picks.
-            source: (self.source.kind != SourceKind::SystemOutput).then(|| self.source.clone()),
+            source: self.saved_source(),
         });
         self.dirty_since = None;
     }
 
     pub fn update(&mut self, message: Message) -> Task<Message> {
-        // Frames refresh them themselves when the shaders folder changes.
-        let frame = matches!(message, Message::Frame(_));
+        // Frames refresh them themselves when the shaders folder changes, and the
+        // pointer (as often as the mouse moves) changes no settings.
+        let settles = !matches!(message, Message::Frame(_) | Message::Pointer(_));
+        let pointer = matches!(message, Message::Pointer(_));
         let task = self.handle(message);
-        if !frame {
+        if settles {
             self.refresh_shaders();
             self.forget_redos();
+            self.refresh_picking();
+        }
+        // (Frames change the settings only by themselves; everything else, the user.)
+        if !pointer {
+            self.note_song_changes(settles);
         }
         task
     }
@@ -896,6 +1097,145 @@ impl App {
             resolved,
             problem,
         };
+
+        self.vis_effects = self.effects_in_use(false, &warps);
+        self.bg_effects = self.effects_in_use(true, &warps);
+    }
+
+    /// A section's shader effects, each with its shader or why it can't be drawn.
+    fn effects_in_use(&self, background: bool, warps: &[String]) -> Vec<ActiveEffect> {
+        let (list, values) = if background {
+            let b = &self.sections.background;
+            (&b.effects, &b.values)
+        } else {
+            let v = &self.sections.visualizer;
+            (&v.effects, &v.values)
+        };
+        list.iter()
+            .map(|e| {
+                let (shader, problem) = match self.shaders.effect(&e.name, background) {
+                    Some(Ok(p)) => {
+                        let resolved = p.decls.resolve(values.get(&e.name), warps);
+                        (Some((p.clone(), resolved)), None)
+                    }
+                    Some(Err(err)) => (None, Some(err.clone())),
+                    None => {
+                        let gone = format!("There's no effect called \"{}\" any more.", e.name);
+                        (None, Some(gone))
+                    }
+                };
+                ActiveEffect {
+                    name: e.name.clone(),
+                    label: (self.shaders.get(&e.name))
+                        .map_or(&e.name, |s| &s.label)
+                        .clone(),
+                    on: e.on,
+                    shader,
+                    problem,
+                }
+            })
+            .collect()
+    }
+
+    /// The visualizer's (or the background's) shader effects, as they are now.
+    pub(crate) fn effects(&self, background: bool) -> &[ActiveEffect] {
+        if background {
+            &self.bg_effects
+        } else {
+            &self.vis_effects
+        }
+    }
+
+    /// The shader effects to draw over the visualizer (or the background) this frame.
+    pub(crate) fn effect_passes(&self, background: bool) -> Vec<crate::effects::Pass> {
+        self.effects(background)
+            .iter()
+            .filter(|e| e.on)
+            .filter_map(|e| {
+                let (prepared, resolved) = e.shader.as_ref()?;
+                Some(crate::effects::Pass {
+                    shader: prepared.compiled.clone(),
+                    settings: resolved.pack(),
+                })
+            })
+            .collect()
+    }
+
+    /// The visualizer's (or the background's) shader effects, to change.
+    fn effects_mut(&mut self, background: bool) -> &mut Vec<ShaderEffect> {
+        if background {
+            &mut self.sections.background.effects
+        } else {
+            &mut self.sections.visualizer.effects
+        }
+    }
+
+    /// Add the effect called `name` to the visualizer's (or the background's) shader
+    /// effects, unless it's there already.
+    fn add_effect(&mut self, background: bool, name: String) {
+        let list = self.effects_mut(background);
+        if !list.iter().any(|e| e.name == name) {
+            list.push(ShaderEffect { name, on: true });
+            self.mark_dirty();
+        }
+    }
+
+    /// Move, turn on or off or remove the shader effect at `index`. The keyboard focus
+    /// follows one that moves.
+    fn change_effect(&mut self, background: bool, index: usize, change: EffectChange) {
+        let list = self.effects_mut(background);
+        if index >= list.len() {
+            return;
+        }
+        let moved = match change {
+            EffectChange::Toggle => {
+                list[index].on = !list[index].on;
+                None
+            }
+            EffectChange::Earlier if index > 0 => Some(index - 1),
+            EffectChange::Later if index + 1 < list.len() => Some(index + 1),
+            EffectChange::Remove => {
+                list.remove(index);
+                None
+            }
+            EffectChange::Earlier | EffectChange::Later => return,
+        };
+        if let Some(to) = moved {
+            list.swap(index, to);
+            let last = list.len() - 1;
+            let [_, earlier, later, ..] = EFFECT_IDS[usize::from(background)];
+            if let Some(FocusId::Indexed(id, i)) = &mut self.focus
+                && *i == index
+                && (*id == earlier || *id == later)
+            {
+                *i = to;
+                // At the end of the list, that button does nothing: the other one.
+                if *id == earlier && to == 0 {
+                    *id = later;
+                } else if *id == later && to == last {
+                    *id = earlier;
+                }
+            }
+        }
+        self.mark_dirty();
+    }
+
+    /// Set a setting of one of the visualizer's (or the background's) shaders or
+    /// shader effects.
+    pub(crate) fn set_shader_value(
+        &mut self,
+        background: bool,
+        shader: String,
+        id: String,
+        value: serde_json::Value,
+    ) {
+        let values = if background {
+            &mut self.sections.background.values
+        } else {
+            &mut self.sections.visualizer.values
+        };
+        values.entry(shader).or_default().insert(id, value);
+        self.mark_dirty();
     }
 
     fn handle(&mut self, message: Message) -> Task<Message> {
@@ -905,7 +1245,10 @@ impl App {
             self.idle_since = None;
         }
         match message {
-            Message::Frame(now) => self.tick(now),
+            Message::Frame(now) => {
+                self.tick(now);
+                return self.follow_song();
+            }
             Message::Key(event) => {
                 if !self.move_only() {
                     self.last_activity = self.now.max(Instant::now());
@@ -967,14 +1310,21 @@ impl App {
                 id,
                 value,
             } => {
-                let (values, name) = if background {
-                    (&mut self.sections.background.values, &self.bg.name)
-                } else {
-                    (&mut self.sections.visualizer.values, &self.vis.name)
-                };
-                values.entry(name.clone()).or_default().insert(id, value);
-                self.mark_dirty();
+                let shader = if background { &self.bg } else { &self.vis };
+                self.set_shader_value(background, shader.name.clone(), id, value);
             }
+            Message::AddEffect { background, name } => self.add_effect(background, name),
+            Message::ChangeEffect {
+                background,
+                index,
+                change,
+            } => self.change_effect(background, index, change),
+            Message::SetEffectValue {
+                background,
+                effect,
+                id,
+                value,
+            } => self.set_shader_value(background, effect, id, value),
             Message::ResetShaderValues(background) => {
                 if background {
                     self.sections.background.values.remove(&self.bg.name);
@@ -985,7 +1335,7 @@ impl App {
             }
             Message::CopyShader(name) => match shaders::copy_builtin(&name) {
                 Ok(copy) => {
-                    let _ = self.shaders.refresh(self.now + Duration::from_secs(60));
+                    let _ = self.shaders.refresh_now(self.now);
                     eprintln!("undavi: copied {name} to {}", copy.display());
                     if let Some(dir) = copy.parent() {
                         crate::about::open_url(&dir.to_string_lossy());
@@ -993,10 +1343,31 @@ impl App {
                 }
                 Err(e) => eprintln!("undavi: couldn't copy {name}: {e}"),
             },
+            Message::OpenPresetFolder => match self.preset_folder.dir().map(Path::to_path_buf) {
+                Some(dir) => {
+                    // Write what's waiting first (a name being typed too), so the files
+                    // are there.
+                    self.finish_edit();
+                    self.save();
+                    if let Err(e) = std::fs::create_dir_all(&dir) {
+                        eprintln!("undavi: couldn't make the presets folder: {e}");
+                    }
+                    crate::about::open_url(&dir.to_string_lossy());
+                }
+                None => eprintln!("undavi: there's no config folder for the presets"),
+            },
+            Message::Dropped(path) => return self.dropped(&path),
+            Message::StartedAgain(files) => {
+                let added = files.iter().map(|file| self.dropped(file));
+                let forward = window::oldest().and_then(|id| {
+                    Task::batch([window::minimize(id, false), window::gain_focus(id)])
+                });
+                return Task::batch(added.collect::<Vec<_>>()).chain(forward);
+            }
             Message::OpenShaderFolder => match shaders::prepare_folder() {
                 Ok(dir) => {
                     // Pick up the examples right away.
-                    let _ = self.shaders.refresh(self.now + Duration::from_secs(60));
+                    let _ = self.shaders.refresh_now(self.now);
                     crate::about::open_url(&dir.to_string_lossy());
                 }
                 Err(e) => eprintln!("undavi: couldn't open the shaders folder: {e}"),
@@ -1056,6 +1427,44 @@ impl App {
             }
             Message::ClosePicker => {
                 self.picker_open = false;
+                if self.focus.is_some() {
+                    self.focus = Some(FocusId::Named("pill"));
+                }
+            }
+            Message::OpenFile => {
+                self.picker_open = false;
+                if self.focus.is_some() {
+                    self.focus = Some(FocusId::Named("pill"));
+                }
+                let extensions = crate::audio::file::EXTENSIONS;
+                // (The dialog belongs to Undavi's window, so it isn't hidden behind it.)
+                return window::oldest()
+                    .and_then(window::raw_id::<Message>)
+                    .then(move |owner| {
+                        let ask = move || crate::dialog::open(Some(owner), &extensions);
+                        Task::perform(on_thread("undavi-dialog", ask), Message::FileChosen)
+                    });
+            }
+            // The song plays if it can; if not, what was playing goes on, and the pop-up
+            // says why.
+            Message::FileChosen(Ok(Some(path))) => {
+                let source = Source::file(&path);
+                match Capture::start(&self.host, &source) {
+                    Ok(capture) => {
+                        self.reconnecting = false;
+                        self.use_capture(source, capture);
+                    }
+                    Err(e) => {
+                        let why = format!("Undavi couldn't play {}: {e}.", source.label);
+                        self.show_notice("Couldn't open a song", why);
+                    }
+                }
+            }
+            Message::FileChosen(Ok(None)) => {}
+            // Nothing opened: the pop-up says why.
+            Message::FileChosen(Err(why)) => self.show_notice("Couldn't open a song", why),
+            Message::CloseNotice => {
+                self.notice = None;
                 if self.focus.is_some() {
                     self.focus = Some(FocusId::Named("pill"));
                 }
@@ -1323,6 +1732,14 @@ impl App {
         if self.shaders.refresh(now) {
             self.refresh_shaders();
         }
+        // And the presets folder, for presets added, changed or deleted by hand (not
+        // while ours wait to be written, or a name is being typed).
+        if self.dirty_since.is_none()
+            && self.settings.editing.is_none()
+            && self.preset_folder.changed(now)
+        {
+            self.reload_presets();
+        }
         let loudness = level.map_or(0.0, |db| (db + 60.0) / 60.0);
         self.shader_audio
             .follow(shader_bands.as_ref(), self.beat.pulse(), loudness, dt);
@@ -1395,7 +1812,10 @@ impl App {
             playing || sound || monitor || light || found || turning,
         );
 
-        if self.dirty_since.is_some_and(|t| now - t >= SAVE_DELAY) {
+        // (Not while a preset's name is being typed: it's its file's name too.)
+        if self.dirty_since.is_some_and(|t| now - t >= SAVE_DELAY)
+            && self.settings.editing.is_none()
+        {
             self.save();
         }
         self.monitor.update_cost = started.elapsed();
@@ -1736,7 +2156,9 @@ impl App {
                 .as_ref()
                 .and_then(|id| self.focus_reg.activate(id)),
             Key::Named(Named::Escape) => {
-                if self.update.shown() {
+                if self.notice.is_some() {
+                    Some(Message::CloseNotice)
+                } else if self.update.shown() {
                     Some(Message::CloseUpdate)
                 } else if self.picker_open {
                     Some(Message::ClosePicker)
@@ -1896,7 +2318,7 @@ impl App {
     /// Tab / Shift+Tab. Text inputs get real iced focus; controls in a scrolling list
     /// scroll into view.
     fn move_focus(&mut self, back: bool) -> Task<Message> {
-        let trap: Option<&[Scope]> = if self.update.shown() {
+        let trap: Option<&[Scope]> = if self.update.shown() || self.notice.is_some() {
             Some(&[Scope::Dialog])
         } else if self.picker_open {
             Some(&[Scope::Picker])
@@ -2564,6 +2986,12 @@ mod tests {
         render_at("narrow-480-controls", 480.0, 800.0, &|app| {
             open(app, SectionId::Controls);
         });
+        // Choosing what goes into a new preset: the stars are checkboxes.
+        render("settings-choosing", &|app| {
+            open(app, SectionId::Visualizer);
+            vis_set(app, "glow", true);
+            send(app, SettingsMessage::Pick);
+        });
         // Every section's presets, and a group of them.
         let grouped = |app: &mut App| {
             open(app, SectionId::Colors);
@@ -2585,6 +3013,38 @@ mod tests {
         render("settings-presets-group", &|app| {
             grouped(app);
             send(app, SettingsMessage::Choose(SectionId::Colors));
+        });
+        // A group exported from its editor.
+        render("settings-presets-exported", &|app| {
+            grouped(app);
+            let what = Editing::Group(0);
+            send(app, SettingsMessage::Edit(Some(what)));
+            let note = "Saved Night drive.ugp in C:\\Users\\you\\Downloads.";
+            app.settings.exported = Some((what, note.into()));
+        });
+        // A preset for a song, in its editor, with the song playing to add.
+        render("settings-presets-songs", &|app| {
+            open(app, SectionId::Colors);
+            send(app, SettingsMessage::Page(Page::Presets));
+            send(app, SettingsMessage::NewGroup);
+            send(
+                app,
+                SettingsMessage::Rename(Editing::Group(0), "Harbor lights".into()),
+            );
+            let song = crate::settings::Song::new("Paper lanterns", "Luna Bay", "Moon / Tide");
+            app.sections.groups[0].songs.push(song);
+        });
+        // What a group dropped on the window brought.
+        render("settings-presets-sharing", &|app| {
+            grouped(app);
+            send(app, SettingsMessage::Edit(None));
+            let note = "Added 1 preset group and 3 presets from Catppuccin.ugp.";
+            app.settings.note = Some(note.into());
+            // (Snapshots don't scroll: the rest is folded away.)
+            let outline = app.outline(Page::Presets);
+            for g in &outline[..outline.len() - 1] {
+                send(app, SettingsMessage::Fold(Page::Presets, g.title.clone()));
+            }
         });
         render_at("narrow-480-presets-page", 480.0, 900.0, &|app| {
             grouped(app);
@@ -2618,7 +3078,53 @@ mod tests {
             app.sections.colors.palette = Palette::Aurora;
             app.sections.colors.gradient = GradientDir::Along;
         });
+        // Shader effects over the visualizer and the background, and their settings
+        // (with the page's other groups folded away, to show them).
+        let fx_dir = effects_folder("snapshots");
+        let with_effects = |app: &mut App| {
+            app.shaders = shaders::Library::new(Some(fx_dir.clone()));
+            let _ = app.shaders.refresh(app.now);
+            let effect = |name: &str| ShaderEffect {
+                name: name.into(),
+                on: true,
+            };
+            app.sections.visualizer.effects = vec![effect("embers"), effect("chromatic")];
+            app.sections.background.effects = vec![effect("particles")];
+        };
+        render("effects", &with_effects);
+        for (name, id) in [
+            ("settings-effects-visualizer", SectionId::Visualizer),
+            ("settings-effects-background", SectionId::Background),
+        ] {
+            render(name, &|app| {
+                with_effects(app);
+                app.refresh_shaders();
+                open(app, id);
+                let titles: Vec<String> = app
+                    .outline(id.into())
+                    .into_iter()
+                    .map(|g| g.title)
+                    .collect();
+                let first = titles.iter().position(|t| t == "Shader effects").unwrap();
+                for title in &titles[..first] {
+                    send(app, SettingsMessage::Fold(id.into(), title.clone()));
+                }
+            });
+        }
+        let _ = std::fs::remove_dir_all(&fx_dir);
         render("picker", &|app| app.picker_open = true);
+        // No file chooser, on Linux.
+        render("notice", &|app| {
+            app.notice = Some(Notice {
+                title: "Couldn't open a song".into(),
+                body: crate::dialog::NO_CHOOSER.into(),
+            });
+        });
+        // A song from a file playing (as far as the menu knows).
+        render("picker-file", &|app| {
+            app.source = Source::file(std::path::Path::new("/music/Midnight City.mp3"));
+            app.picker_open = true;
+        });
         render("about", &|app| app.about_open = true);
         render("about-license", &|app| {
             app.about_open = true;
@@ -3333,13 +3839,19 @@ mod tests {
         press(&mut app, named(Named::Enter), false);
         assert!(app.picker_open);
         assert!(matches!(app.focus, Some(FocusId::Indexed("src", _))));
+        let mut opens_a_file = false;
         for _ in 0..20 {
             press(&mut app, named(Named::Tab), false);
+            opens_a_file |= app.focus == Some(FocusId::Named("open-file"));
             assert!(
-                matches!(app.focus, Some(FocusId::Indexed("src", _))),
+                matches!(
+                    app.focus,
+                    Some(FocusId::Indexed("src", _) | FocusId::Named("open-file"))
+                ),
                 "Tab stays in the picker"
             );
         }
+        assert!(opens_a_file, "Open file is in it too");
         press(&mut app, named(Named::Escape), false);
         assert!(!app.picker_open);
         assert_eq!(app.focus, Some(FocusId::Named("pill")));
@@ -3468,7 +3980,7 @@ mod tests {
         assert!(has(&app, "save-preset") && has(&app, "discard-preset"));
         send(&mut app, M::SavePreset);
         assert!(!app.settings.menu, "picking something closes the menu");
-        assert_eq!(app.sections.sound.presets[0].settings.sensitivity, 20);
+        assert_eq!(app.sections.sound.presets[0].settings["sensitivity"], 20);
         app.sections.sound.sensitivity = 30;
         send(&mut app, M::DiscardChanges);
         assert_eq!(app.sections.sound.sensitivity, 20);
@@ -3508,7 +4020,13 @@ mod tests {
         assert_eq!(app.vis.name, shaders::RADIAL);
         send(&mut app, M::Cancel);
         assert!(!app.settings.open);
-        assert_eq!(app.sections, before);
+        for id in SectionId::ALL {
+            let (now, was) = (app.sections.get(id), before.get(id));
+            assert_eq!(now.json(), was.json(), "{}", id.name());
+            assert_eq!(now.selected(), was.selected(), "{}", id.name());
+        }
+        // (Presets are files, saved when they're saved.)
+        assert_eq!(app.sections.visualizer.yours(), ["Preset 1"]);
         assert_eq!(app.vis.name, shaders::BARS, "the screen too");
         assert_eq!(app.custom_hex, custom_hex_strings(&Palette::Undavi));
 
@@ -3620,7 +4138,11 @@ mod tests {
         // Searching finds groups by the labels in them, and expands them.
         send(&mut app, M::Search("VIGN".into()));
         let _ = app.view();
-        let effects = app.outline(SectionId::Background.into()).len() - 1;
+        let effects = app
+            .outline(SectionId::Background.into())
+            .iter()
+            .position(|g| g.title == "Effects")
+            .unwrap();
         assert!(
             app.focus_reg
                 .contains(&group(SectionId::Background, effects))
@@ -3654,12 +4176,217 @@ mod tests {
         );
     }
 
+    /// A shaders folder with the effect examples, one effect that doesn't compile, and
+    /// a visualizer.
+    fn effects_folder(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("undavi-{name}-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        for (file, code) in shaders::EXAMPLES {
+            if ["particles.wgsl", "embers.wgsl", "chromatic.wgsl"].contains(&file) {
+                std::fs::write(dir.join(file), code).unwrap();
+            }
+        }
+        std::fs::write(
+            dir.join("broken.wgsl"),
+            "fn effect(uv: vec2<f32>, t: f32) -> vec4<f32> { return nope; }",
+        )
+        .unwrap();
+        // Two with a group of the same name.
+        for name in ["haze", "mist"] {
+            std::fs::write(
+                dir.join(format!("{name}.wgsl")),
+                concat!(
+                    "// @section Look\n",
+                    "// @setting fog: int(0, 100) = 50 \"Fog\"\n",
+                    "fn effect(uv: vec2<f32>, t: f32) -> vec4<f32> { return image(uv); }\n",
+                ),
+            )
+            .unwrap();
+        }
+        dir
+    }
+
+    #[test]
+    fn an_exported_preset_takes_the_shaders_it_uses() {
+        let dir = effects_folder("export-shaders");
+        let out = dir.join("out");
+        let mut app = test_app();
+        app.shaders = shaders::Library::new(Some(dir.clone()));
+        app.tick(app.now + Duration::from_millis(16));
+        app.export_to = Some(out.clone());
+        open(&mut app, SectionId::Visualizer);
+        app.sections.visualizer.effects = vec![ShaderEffect {
+            name: "embers".into(),
+            on: true,
+        }];
+        send(&mut app, SettingsMessage::SaveNewPreset);
+        let what = Editing::Preset(SectionId::Visualizer, 0);
+        send(&mut app, SettingsMessage::Edit(Some(what)));
+        send(&mut app, SettingsMessage::Export(what));
+        let file = out.join(format!("{}.usp", app.sections.visualizer.presets[0].name));
+        let json: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&file).unwrap()).unwrap();
+        let embers = shaders::EXAMPLES.iter().find(|(f, _)| *f == "embers.wgsl");
+        assert_eq!(json["shaders"]["embers"], embers.unwrap().1);
+        // Only that: Bars is everyone's.
+        assert_eq!(json["shaders"].as_object().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn shader_effects_are_added_moved_and_removed() {
+        let dir = effects_folder("effects");
+        let mut app = test_app();
+        app.shaders = shaders::Library::new(Some(dir.clone()));
+        app.tick(app.now + Duration::from_millis(16));
+        open(&mut app, SectionId::Visualizer);
+        let has = |app: &App, id: FocusId| {
+            let _ = app.view();
+            app.focus_reg.contains(&id)
+        };
+        // The effects for each place are offered there (the one that doesn't work in
+        // either, in both, to show why).
+        let offered = |app: &mut App, page: SectionId, id: &'static str| -> Vec<String> {
+            open(app, page);
+            let _ = app.view();
+            (0..)
+                .map_while(|i| app.focus_reg.activate(&FocusId::Indexed(id, i)))
+                .map(|m| match m {
+                    Message::AddEffect { name, .. } => name,
+                    _ => panic!("not an effect"),
+                })
+                .collect()
+        };
+        assert_eq!(
+            offered(&mut app, SectionId::Background, "bg-fx-add"),
+            ["broken", "chromatic", "haze", "mist", "particles"]
+        );
+        assert_eq!(
+            offered(&mut app, SectionId::Visualizer, "vis-fx-add"),
+            ["broken", "chromatic", "embers", "haze", "mist"]
+        );
+        assert!(has(&app, FocusId::Indexed("vis-fx-add", 2)), "embers");
+        let add = |app: &mut App, background, name: &str| {
+            let _ = app.update(Message::AddEffect {
+                background,
+                name: name.into(),
+            });
+        };
+        add(&mut app, false, "embers");
+        add(&mut app, false, "chromatic");
+        add(&mut app, false, "embers");
+        let names = |app: &App| -> Vec<String> {
+            let v = app.sections.visualizer.effects.iter();
+            v.map(|e| e.name.clone()).collect()
+        };
+        assert_eq!(names(&app), ["embers", "chromatic"], "each once");
+        // The list is undone as one setting.
+        let list = SettingKey::Fields(SectionId::Visualizer, &["effects"]);
+        send(&mut app, SettingsMessage::Undo(list.clone()));
+        assert!(names(&app).is_empty());
+        send(&mut app, SettingsMessage::Redo(list));
+        assert_eq!(names(&app), ["embers", "chromatic"]);
+        assert_eq!(app.effect_passes(false).len(), 2);
+        assert!(app.effect_passes(true).is_empty());
+
+        // Their settings show under them, and change, undo and star like any other.
+        let titles = app.group_titles(SectionId::Visualizer.into());
+        assert!(titles.ends_with(&["Shader effects".into(), "embers".into(), "chromatic".into()]));
+        let _ = app.update(Message::SetEffectValue {
+            background: false,
+            effect: "embers".into(),
+            id: "amount".into(),
+            value: 90.into(),
+        });
+        assert_eq!(app.sections.visualizer.values["embers"]["amount"], 90);
+        let key = SettingKey::Effect {
+            background: false,
+            effect: "embers".into(),
+            id: "amount".into(),
+        };
+        assert_eq!(key.favorite().as_deref(), Some("visualizer:embers:amount"));
+        send(&mut app, SettingsMessage::Undo(key.clone()));
+        assert_eq!(app.sections.visualizer.values["embers"]["amount"], 60);
+        send(&mut app, SettingsMessage::Redo(key));
+        assert_eq!(app.sections.visualizer.values["embers"]["amount"], 90);
+
+        // Moving one: the focus goes along, to the other button at the end.
+        let change = |app: &mut App, index, change| {
+            let _ = app.update(Message::ChangeEffect {
+                background: false,
+                index,
+                change,
+            });
+        };
+        app.focus = Some(FocusId::Indexed("vis-fx-earlier", 1));
+        change(&mut app, 1, EffectChange::Earlier);
+        assert_eq!(names(&app), ["chromatic", "embers"]);
+        assert_eq!(app.focus, Some(FocusId::Indexed("vis-fx-later", 0)));
+        change(&mut app, 0, EffectChange::Earlier);
+        change(&mut app, 1, EffectChange::Later);
+        assert_eq!(names(&app), ["chromatic", "embers"], "nowhere to go");
+        // Off: not drawn, no settings, still in its place.
+        change(&mut app, 1, EffectChange::Toggle);
+        assert_eq!(app.effect_passes(false).len(), 1);
+        let titles = app.group_titles(SectionId::Visualizer.into());
+        assert!(!titles.contains(&"embers".into()));
+        change(&mut app, 0, EffectChange::Remove);
+        assert_eq!(names(&app), ["embers"]);
+        assert!(
+            app.sections.visualizer.values.contains_key("embers"),
+            "kept"
+        );
+
+        // Where it doesn't work, or isn't any more: it says why and isn't drawn.
+        add(&mut app, true, "broken");
+        add(&mut app, true, "embers");
+        add(&mut app, true, "particles");
+        let problems: Vec<bool> = app.bg_effects.iter().map(|e| e.problem.is_some()).collect();
+        assert_eq!(problems, [true, true, false]);
+        assert_eq!(app.effect_passes(true).len(), 1);
+        std::fs::remove_file(dir.join("particles.wgsl")).unwrap();
+        let _ = app.shaders.refresh_now(app.now);
+        app.refresh_shaders();
+        assert!(
+            app.bg_effects[2]
+                .problem
+                .as_deref()
+                .unwrap()
+                .contains("particles")
+        );
+        assert!(app.effect_passes(true).is_empty());
+        open(&mut app, SectionId::Background);
+        let _ = app.view();
+
+        // Cancel puts the lists back.
+        send(&mut app, SettingsMessage::Cancel);
+        assert!(app.sections.background.effects.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn the_outline_matches_the_content() {
         let mut app = test_app();
         app.sections.sound.gravity = true;
         app.sections.sound.auto_gain = true;
         vis_set(&mut app, "glow", true);
+        // With shader effects, on and off, working or not.
+        let dir = effects_folder("outline");
+        app.shaders = shaders::Library::new(Some(dir.clone()));
+        let _ = app.shaders.refresh(app.now);
+        let effect = |name: &str, on| ShaderEffect {
+            name: name.into(),
+            on,
+        };
+        app.sections.visualizer.effects = vec![
+            effect("embers", true),
+            effect("broken", true),
+            effect("haze", true),
+            effect("mist", true),
+        ];
+        app.sections.background.effects =
+            vec![effect("chromatic", false), effect("particles", true)];
         for mode in [NowPlayingMode::Header, NowPlayingMode::Off] {
             app.sections.now_playing.mode = mode;
             app.sections.lyrics.show = mode == NowPlayingMode::Header;
@@ -3682,6 +4409,7 @@ mod tests {
                 }
             }
         }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -3872,7 +4600,11 @@ mod tests {
         let mut app = test_app();
         app.sections.background.settings.grain_pct = 10;
         open(&mut app, SectionId::Sound);
-        let effects = app.outline(SectionId::Background.into()).len() - 1;
+        let effects = app
+            .outline(SectionId::Background.into())
+            .iter()
+            .position(|g| g.title == "Effects")
+            .unwrap();
         send(
             &mut app,
             M::Fold(SectionId::Background.into(), "Effects".into()),
@@ -3973,6 +4705,344 @@ mod tests {
     }
 
     #[test]
+    fn choosing_what_a_new_preset_holds() {
+        use SettingsMessage as M;
+        let mut app = test_app();
+        open(&mut app, SectionId::Sound);
+        app.sections.sound.sensitivity = 10;
+        let has = |app: &App, id| {
+            let _ = app.view();
+            app.focus_reg.contains(&FocusId::Named(id))
+        };
+        let part = |name: &str| vec![name.to_string()];
+        send(&mut app, M::ToggleMenu);
+        assert!(has(&app, "pick-preset"));
+        send(&mut app, M::Pick);
+        assert!(!app.settings.menu);
+        // At first, what differs from the preset in use.
+        let picking = app.settings.picking.clone().unwrap();
+        assert_eq!(picking.checked(), [part("sensitivity")].into());
+        // The window's buttons are the chooser's.
+        assert!(has(&app, "pick-all") && has(&app, "pick-save") && !has(&app, "done"));
+        send(&mut app, M::PickParts(vec![part("spread")]));
+        send(&mut app, M::PickParts(vec![part("sensitivity")]));
+        assert_eq!(
+            app.settings.picking.as_ref().unwrap().checked(),
+            [part("spread")].into()
+        );
+        // All, then none: then there's nothing to save.
+        send(&mut app, M::PickAll);
+        assert!(app.settings.picking.as_ref().unwrap().everything());
+        send(&mut app, M::PickAll);
+        assert!(app.settings.picking.as_ref().unwrap().checked().is_empty());
+        let _ = app.view();
+        assert!(
+            app.focus_reg
+                .activate(&FocusId::Named("pick-save"))
+                .is_none()
+        );
+        send(&mut app, M::SavePicked);
+        assert!(app.sections.sound.presets.is_empty());
+
+        send(&mut app, M::PickParts(vec![part("sensitivity")]));
+        send(&mut app, M::SavePicked);
+        assert!(app.settings.picking.is_none());
+        let preset = &app.sections.sound.presets[0];
+        assert!(!preset.complete);
+        assert_eq!(preset.settings.keys().collect::<Vec<_>>(), ["sensitivity"]);
+        // Then it's named, in the menu.
+        assert!(app.settings.menu);
+        assert_eq!(
+            app.settings.editing,
+            Some(Editing::Preset(SectionId::Sound, 0))
+        );
+
+        // Choosing ends with the page.
+        send(&mut app, M::Edit(None));
+        send(&mut app, M::Pick);
+        assert!(app.settings.picking.is_some());
+        send(&mut app, M::Page(SectionId::Colors.into()));
+        assert!(app.settings.picking.is_none());
+    }
+
+    #[test]
+    fn a_song_uses_its_presets_until_the_next_one() {
+        use crate::settings::{GroupPreset, Preset, PresetGroup, Song};
+        let mut app = test_app();
+        let track = test_track();
+        let song = Song::new(&track.title, &track.artist, &track.album);
+        let preset = |name: &str, shader: &str, songs: Vec<Song>| Preset {
+            name: name.into(),
+            settings: [("shader".to_string(), serde_json::json!(shader))]
+                .into_iter()
+                .collect(),
+            songs,
+            ..Preset::default()
+        };
+        // A group for the song (Ember colors, Radial), and a visualizer preset for it
+        // (Wave), which goes on top of the group's.
+        app.sections.visualizer.presets_mut().extend([
+            preset("Radial", shaders::RADIAL, Vec::new()),
+            preset("Wave", shaders::WAVE, vec![song.clone()]),
+        ]);
+        let in_group = |preset| GroupPreset {
+            preset,
+            changes: Default::default(),
+        };
+        app.sections.groups.push(PresetGroup {
+            name: "Night".into(),
+            presets: [
+                (
+                    SectionId::Colors,
+                    in_group(PresetId::BuiltIn("Ember".into())),
+                ),
+                (SectionId::Visualizer, in_group(PresetId::Yours(0))),
+            ]
+            .into(),
+            // (The player can name it a little differently.)
+            songs: vec![Song::new("SOMEWHERE, SLOWLY ", "luna bay", "moon / tide")],
+            file: None,
+        });
+        let before = app.sections.clone();
+        let as_before = |app: &App, id| !app.sections.section_differs(&before, id);
+
+        app.track = Some(track.clone());
+        let _ = app.follow_song();
+        assert_eq!(app.sections.visualizer.shader, shaders::WAVE);
+        assert_eq!(app.sections.visualizer.selected(), PresetId::Yours(1));
+        assert_eq!(
+            app.sections.colors.selected(),
+            PresetId::BuiltIn("Ember".into())
+        );
+        // They aren't saved as the ones in use.
+        let saved = app.saved_sections();
+        for id in [SectionId::Visualizer, SectionId::Colors] {
+            assert!(!saved.section_differs(&before, id), "{id:?}");
+        }
+        // The next song: back to how they were.
+        app.track = Some(Track {
+            title: "Another".into(),
+            ..track.clone()
+        });
+        let _ = app.follow_song();
+        assert!(as_before(&app, SectionId::Visualizer));
+        assert!(as_before(&app, SectionId::Colors));
+
+        // What's changed while it plays stays; the rest goes back.
+        app.track = Some(track.clone());
+        let _ = app.follow_song();
+        let _ = app.update(Message::PickVisualizer(shaders::BARS.into()));
+        app.track = None;
+        let _ = app.follow_song();
+        assert_eq!(app.sections.visualizer.shader, shaders::BARS);
+        assert_eq!(app.sections.visualizer.selected(), PresetId::Yours(1));
+        assert!(as_before(&app, SectionId::Colors));
+
+        // While the settings are open, a song leaves them as they are, and so does
+        // closing them during it.
+        app.sections = before.clone();
+        app.settings.open = true;
+        app.track = Some(track.clone());
+        let _ = app.follow_song();
+        assert!(as_before(&app, SectionId::Visualizer));
+        app.settings.open = false;
+        let _ = app.follow_song();
+        assert!(as_before(&app, SectionId::Visualizer));
+    }
+
+    #[test]
+    fn a_preset_is_made_for_the_song_playing_in_its_editor() {
+        use crate::settings::{Preset, Song};
+        let mut app = test_app();
+        app.sections.visualizer.presets_mut().push(Preset {
+            name: "Mine".into(),
+            ..Preset::default()
+        });
+        app.sections
+            .new_group(&[SectionId::Colors], &|_, v| v.clone());
+        for what in [Editing::Preset(SectionId::Visualizer, 0), Editing::Group(0)] {
+            // Nothing playing, nothing to add.
+            app.track = None;
+            send(&mut app, SettingsMessage::AddSong(what));
+            assert!(app.songs_of(what).is_empty());
+            // Once, however often it's pressed.
+            app.track = Some(test_track());
+            send(&mut app, SettingsMessage::AddSong(what));
+            send(&mut app, SettingsMessage::AddSong(what));
+            let song = Song::new("Somewhere, slowly", "Luna Bay", "Moon / Tide");
+            assert_eq!(app.songs_of(what), [song]);
+            send(&mut app, SettingsMessage::RemoveSong(what, 0));
+            assert!(app.songs_of(what).is_empty());
+        }
+    }
+
+    #[test]
+    fn presets_and_groups_come_in_files_and_go_out_in_them() {
+        let dir = std::env::temp_dir().join(format!("undavi-app-share-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut app = test_app();
+        app.preset_folder = config::folder::Folder::new(Some(dir.join("presets")), &app.sections);
+        app.export_to = Some(dir.join("out"));
+        // Someone sends a preset.
+        let sent = dir.join("Loud.usp");
+        let text = r#"{"section": "sound", "settings": {"sensitivity": 90}}"#;
+        std::fs::write(&sent, text).unwrap();
+        // What isn't one is left alone.
+        let _ = app.update(Message::Dropped(dir.join("cover.png")));
+        assert!(!app.settings.open);
+        let _ = app.update(Message::Dropped(sent));
+        assert_eq!(app.sections.sound.yours(), ["Loud"]);
+        assert!(dir.join("presets/sound/Loud.usp").exists());
+        // The Presets page says so, under Sharing.
+        assert!(app.settings.open);
+        assert_eq!(app.settings.page, Page::Presets);
+        let sharing = app.outline(Page::Presets).len() - 1;
+        assert_eq!(app.settings.group, sharing);
+        assert_eq!(
+            app.settings.note.as_deref(),
+            Some("Added 1 preset from Loud.usp.")
+        );
+
+        // Out it goes, in a file of its own, from its editor.
+        let what = Editing::Preset(SectionId::Sound, 0);
+        send(&mut app, SettingsMessage::Edit(Some(what)));
+        let _ = app.view();
+        assert!(
+            app.focus_reg
+                .contains(&FocusId::Indexed("preset-export", 0))
+        );
+        send(&mut app, SettingsMessage::Export(what));
+        let out = dir.join("out");
+        assert!(out.join("Loud.usp").exists());
+        let said = format!("Saved Loud.usp in {}.", out.display());
+        let exported = app.settings.exported.clone();
+        assert_eq!(exported, Some((what, said)));
+        // And a group, with it.
+        send(&mut app, SettingsMessage::Edit(None));
+        assert!(
+            app.settings.exported.is_none(),
+            "the note goes with the editor"
+        );
+        send(
+            &mut app,
+            SettingsMessage::LoadPreset(SectionId::Sound, PresetId::Yours(0)),
+        );
+        send(&mut app, SettingsMessage::NewGroup);
+        let what = Editing::Group(0);
+        send(&mut app, SettingsMessage::Rename(what, "Late/night".into()));
+        send(&mut app, SettingsMessage::Export(what));
+        assert_eq!(app.sections.groups[0].name, "Late-night");
+        let bytes = std::fs::read(out.join("Late-night.ugp")).unwrap();
+        let contents = crate::zip::read(&bytes, 1 << 20, 1 << 20, |_| true).unwrap();
+        let names: Vec<&str> = contents.files.iter().map(|f| f.name.as_str()).collect();
+        assert_eq!(names, ["group.json", "sound/Loud.usp"]);
+        // Dropped, a group comes with its presets.
+        send(&mut app, SettingsMessage::Edit(None));
+        let _ = app.update(Message::Dropped(dir.join("presets/groups/Late-night.ugp")));
+        let note = app.settings.note.as_deref().unwrap_or_default();
+        assert_eq!(note, "You already have what's in Late-night.ugp.");
+        // Opened (double-clicked) while Undavi runs: the same.
+        send(&mut app, SettingsMessage::Done);
+        let _ = app.update(Message::StartedAgain(vec![out.join("Loud.usp")]));
+        assert!(app.settings.open);
+        let note = app.settings.note.as_deref().unwrap_or_default();
+        assert_eq!(note, "You already have what's in Loud.usp.");
+        // Started again with nothing: nothing's added.
+        app.settings.note = None;
+        let _ = app.update(Message::StartedAgain(Vec::new()));
+        assert!(app.settings.note.is_none());
+        // The drop's note goes with the window.
+        send(&mut app, SettingsMessage::Done);
+        assert!(app.settings.note.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_name_being_typed_isnt_written_to_the_folder() {
+        let dir = std::env::temp_dir().join(format!("undavi-app-typing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut app = test_app();
+        app.preset_folder = config::folder::Folder::new(Some(dir.clone()), &app.sections);
+        open(&mut app, SectionId::Sound);
+        send(&mut app, SettingsMessage::SaveNewPreset);
+        let what = Editing::Preset(SectionId::Sound, 0);
+        send(&mut app, SettingsMessage::Edit(Some(what)));
+        send(&mut app, SettingsMessage::Rename(what, "Night/".into()));
+        let later = app.now + SAVE_DELAY * 2;
+        let _ = app.update(Message::Frame(later));
+        assert!(app.dirty_since.is_some(), "it waits");
+        assert!(!dir.join("sound/Night").exists());
+        // Done: then it's saved, under the name as it's kept.
+        send(&mut app, SettingsMessage::Edit(None));
+        let _ = app.update(Message::Frame(later + SAVE_DELAY * 2));
+        assert!(app.dirty_since.is_none());
+        assert!(dir.join("sound/Night-.usp").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_song_can_be_opened_from_the_source_menu() {
+        let mut app = test_app();
+        app.picker_open = true;
+        let _ = app.view();
+        assert!(app.focus_reg.contains(&FocusId::Named("open-file")));
+        // (The Open dialog runs in the background; in tests it never opens.)
+        let _ = app.update(Message::OpenFile);
+        assert!(!app.picker_open);
+        // Picking nothing changes nothing.
+        let source = app.source.clone();
+        let _ = app.update(Message::FileChosen(Ok(None)));
+        assert_eq!(app.source, source);
+        // No file chooser (Linux without one): the pop-up says why, until it's closed.
+        let why = crate::dialog::NO_CHOOSER.to_string();
+        let _ = app.update(Message::FileChosen(Err(why.clone())));
+        assert_eq!(app.notice.as_ref().map(|n| &n.body), Some(&why));
+        let _ = app.view();
+        assert!(app.focus_reg.contains(&FocusId::Named("notice-ok")));
+        press(&mut app, named(Named::Escape), false);
+        assert!(app.notice.is_none());
+        // A file that isn't a song: what was playing goes on, and the pop-up says why.
+        let dir = std::env::temp_dir().join(format!("undavi-not-a-song-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("notes.mp3");
+        std::fs::write(&bad, "not a song").unwrap();
+        let before = app.source.clone();
+        let _ = app.update(Message::FileChosen(Ok(Some(bad))));
+        assert_eq!(app.source, before);
+        let body = app.notice.take().unwrap().body;
+        assert!(
+            body.starts_with("Undavi couldn't play notes.mp3: "),
+            "{body}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        // Where there's no dialog, there's no item.
+        app.platform.files = false;
+        app.picker_open = true;
+        let _ = app.view();
+        assert!(!app.focus_reg.contains(&FocusId::Named("open-file")));
+    }
+
+    #[test]
+    fn a_song_from_a_file_isnt_the_source_kept() {
+        let mut app = test_app();
+        let spotify = Source {
+            id: "spotify".into(),
+            label: "Spotify".into(),
+            kind: SourceKind::App,
+        };
+        app.set_source(spotify.clone());
+        assert_eq!(app.saved_source(), Some(spotify.clone()));
+        // A song, then another: still the app before them.
+        app.set_source(Source::file(std::path::Path::new("/music/a.mp3")));
+        app.set_source(Source::file(std::path::Path::new("/music/b.mp3")));
+        assert_eq!(app.saved_source(), Some(spotify));
+        // System Audio after it: the default, so nothing.
+        app.set_source(Source::system(&app.host));
+        assert_eq!(app.saved_source(), None);
+    }
+
+    #[test]
     fn preset_groups_load_several_presets_at_once() {
         use SettingsMessage as M;
         let mut app = test_app();
@@ -3991,7 +5061,7 @@ mod tests {
         assert_eq!(group(&app).name, "Group 1");
         assert_eq!(group(&app).presets.len(), app.section_list().len());
         assert_eq!(
-            group(&app).presets[&SectionId::Colors],
+            group(&app).presets[&SectionId::Colors].preset,
             PresetId::Yours(1),
             "it starts with what's in use"
         );
@@ -4017,7 +5087,7 @@ mod tests {
         // It loads them all, and only them.
         let fill = |app: &App| {
             app.sections
-                .group_in_use(0, &|shader, saved| app.fill_values(shader, saved))
+                .group_in_use(0, &settings::filler(&app.shaders))
         };
         assert!(!fill(&app), "the visualizer isn't Wave yet");
         app.sections.sound.sensitivity = 11;
@@ -4033,13 +5103,17 @@ mod tests {
         // It follows its presets as they move, and lets go of deleted ones.
         let colors = |i| Editing::Preset(SectionId::Colors, i);
         send(&mut app, M::Move(colors(1), -1));
-        assert_eq!(group(&app).presets[&SectionId::Colors], PresetId::Yours(0));
+        assert_eq!(
+            group(&app).presets[&SectionId::Colors].preset,
+            PresetId::Yours(0)
+        );
         for _ in 0..2 {
             send(&mut app, M::Delete(colors(0)));
         }
         assert!(!group(&app).presets.contains_key(&SectionId::Colors));
 
-        // Groups move and delete like presets, and Cancel puts them back.
+        // Groups move and delete like presets. They're files, saved as they're
+        // changed: Cancel leaves them.
         send(&mut app, M::NewGroup);
         send(&mut app, M::Move(Editing::Group(1), -1));
         assert_eq!(app.sections.groups[1].name, "Night drive");
@@ -4048,7 +5122,7 @@ mod tests {
         }
         assert_eq!(app.sections.groups.len(), 1);
         send(&mut app, M::Cancel);
-        assert!(app.sections.groups.is_empty());
+        assert_eq!(app.sections.groups.len(), 1);
     }
 
     #[test]
@@ -4679,6 +5753,8 @@ mod tests {
             media: false,
             always_on_top: false,
             updates: false,
+            drops: false,
+            files: false,
         };
         for id in SectionId::ALL {
             open(&mut app, id);

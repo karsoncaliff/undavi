@@ -12,6 +12,7 @@ pub fn upgrade(json: &mut Value) {
     upgrade_to_v2(json);
     upgrade_to_v3(json);
     upgrade_to_v4(json);
+    upgrade_to_v5(json);
 }
 
 /// The fields named in `names`, under their new names.
@@ -583,4 +584,82 @@ pub fn upgrade_to_v4(json: &mut Value) {
         })
         .collect();
     root.insert("sections".into(), Value::Object(sections));
+}
+
+/// Bring a settings file (as JSON) from before version 5 into the version 5 shape:
+/// the user's presets are pointed to by name rather than by place (the one in use,
+/// and those in groups), since each becomes a file of its own. The presets and groups
+/// themselves stay in the file until they're saved to the presets folder. What points
+/// to a preset that isn't there is left out. Names, which could be the same before, are
+/// made one of a kind first (see [`super::tidy_name`]), so each points to its own
+/// preset. Files already at version 5 are left as they are.
+pub fn upgrade_to_v5(json: &mut Value) {
+    if version(json) >= 5 {
+        return;
+    }
+    let Some(sections) = json.get_mut("sections").and_then(Value::as_object_mut) else {
+        return;
+    };
+    // Each section's presets' names, in their order, as they're kept now.
+    let mut names: Map<String, Value> = Map::new();
+    for (key, section) in sections.iter_mut() {
+        let mut list = Vec::new();
+        if let Some(presets) = section.get_mut("presets").and_then(Value::as_array_mut) {
+            for p in presets {
+                let taken: Vec<&str> = list.iter().filter_map(Value::as_str).collect();
+                let name = p.get("name").and_then(Value::as_str).unwrap_or_default();
+                let name = super::tidy_name(name, "Preset", &taken);
+                if let Some(p) = p.as_object_mut() {
+                    p.insert("name".into(), name.clone().into());
+                }
+                list.push(Value::String(name));
+            }
+        }
+        let list = Value::Array(list);
+        // (General was saved as "window" before it was renamed.)
+        let key = if key == "window" {
+            "general"
+        } else {
+            key.as_str()
+        };
+        names.insert(key.to_string(), list);
+    }
+    let by_name = |section: &str, preset: &Value| -> Option<Value> {
+        let Some(place) = preset.get("yours") else {
+            return Some(preset.clone());
+        };
+        let section = if section == "window" {
+            "general"
+        } else {
+            section
+        };
+        let name = names
+            .get(section)?
+            .get(usize::try_from(place.as_u64()?).ok()?)?;
+        let mut out = Map::new();
+        out.insert("yours".into(), name.as_str()?.into());
+        Some(Value::Object(out))
+    };
+    for (key, section) in sections.iter_mut() {
+        let Some(section) = section.as_object_mut() else {
+            continue;
+        };
+        if let Some(selected) = section.remove("selected")
+            && let Some(selected) = by_name(key, &selected)
+        {
+            section.insert("selected".into(), selected);
+        }
+    }
+    if let Some(Value::Array(groups)) = sections.get_mut("groups") {
+        for g in groups {
+            if let Some(Value::Object(presets)) = g.get_mut("presets") {
+                let old = std::mem::take(presets);
+                *presets = (old.into_iter())
+                    .filter_map(|(section, preset)| {
+                        Some((section.clone(), by_name(&section, &preset)?))
+                    })
+                    .collect();
+            }
+        }
+    }
 }
