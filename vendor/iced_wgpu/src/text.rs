@@ -26,6 +26,10 @@ pub enum Item {
     Group {
         transformation: Transformation,
         text: Vec<Text>,
+        /// Drawn on a canvas: placed exactly, so text that moves glides, and blurred by
+        /// `blurs[i]` (logical px) where there's one (Undavi's patch; see PATCHED.md).
+        canvas: bool,
+        blurs: Vec<f32>,
     },
     Cached {
         transformation: Transformation,
@@ -156,6 +160,8 @@ impl Storage {
                             &cache.text,
                             bounds,
                             new_transformation,
+                            false,
+                            &[],
                         );
                     }
 
@@ -193,6 +199,8 @@ impl Storage {
                         &cache.text,
                         bounds,
                         new_transformation,
+                        false,
+                        &[],
                     );
                 }
 
@@ -333,6 +341,8 @@ impl State {
                 Item::Group {
                     transformation,
                     text,
+                    canvas,
+                    blurs,
                 } => {
                     if self.renderers.len() <= self.prepare_layer {
                         self.renderers.push(cryoglyph::TextRenderer::new(
@@ -355,6 +365,8 @@ impl State {
                         text,
                         layer_bounds * layer_transformation,
                         layer_transformation * *transformation,
+                        *canvas,
+                        blurs,
                     );
 
                     match result {
@@ -451,6 +463,8 @@ fn prepare(
     sections: &[Text],
     layer_bounds: Rectangle,
     layer_transformation: Transformation,
+    exact_position: bool,
+    blurs: &[f32],
 ) -> Result<(), cryoglyph::PrepareError> {
     let mut font_system = font_system().write().expect("Write font system");
     let font_system = font_system.raw();
@@ -503,8 +517,9 @@ fn prepare(
         })
         .collect();
 
-    let text_areas = sections.iter().zip(allocations.iter()).filter_map(
-        |(section, allocation)| {
+    let text_areas = sections.iter().zip(allocations.iter()).enumerate().filter_map(
+        |(i, (section, allocation))| {
+            let blur = blurs.get(i).copied().unwrap_or(0.0);
             let (buffer, position, color, clip_bounds, transformation) =
                 match section {
                     Text::Paragraph {
@@ -618,12 +633,14 @@ fn prepare(
                 &(clip_bounds * transformation * layer_transformation),
             )?;
 
+            let scale = transformation.scale_factor()
+                * layer_transformation.scale_factor();
+
             Some(cryoglyph::TextArea {
                 buffer,
                 left: position.x,
                 top: position.y,
-                scale: transformation.scale_factor()
-                    * layer_transformation.scale_factor(),
+                scale,
                 bounds: cryoglyph::TextBounds {
                     left: clip_bounds.x.round() as i32,
                     top: clip_bounds.y.round() as i32,
@@ -631,6 +648,8 @@ fn prepare(
                     bottom: (clip_bounds.y + clip_bounds.height).round() as i32,
                 },
                 default_color: to_color(color),
+                exact_position,
+                blur: blur * scale,
             })
         },
     );

@@ -245,13 +245,17 @@ impl Layer {
     pub fn draw_text_group(
         &mut self,
         text: Vec<Text>,
+        blurs: Vec<f32>,
         transformation: Transformation,
     ) {
         self.flush_text();
 
+        // (A canvas's: see `text::Item::Group`.)
         self.text.push(text::Item::Group {
             text,
             transformation,
+            canvas: true,
+            blurs,
         });
     }
 
@@ -294,6 +298,8 @@ impl Layer {
             self.text.push(text::Item::Group {
                 transformation: Transformation::IDENTITY,
                 text: self.pending_text.drain(..).collect(),
+                canvas: false,
+                blurs: Vec::new(),
             });
         }
     }

@@ -26,8 +26,24 @@ pub enum Geometry {
         meshes: Vec<Mesh>,
         images: Vec<Image>,
         text: Vec<Text>,
+        /// How much each of `text` is blurred (Undavi's patch; see [`with_text_blur`]).
+        blurs: Vec<f32>,
     },
     Cached(Cache),
+}
+
+std::thread_local! {
+    static TEXT_BLUR: std::cell::Cell<f32> = const { std::cell::Cell::new(0.0) };
+}
+
+/// Blur the text a canvas draws while `f` runs by `blur` (logical px, the radius of a
+/// Gaussian blur; 0 is sharp). Undavi's patch (see PATCHED.md): iced's canvas text has
+/// nowhere to say it. A canvas's cached geometry isn't blurred.
+pub fn with_text_blur<R>(blur: f32, f: impl FnOnce() -> R) -> R {
+    let was = TEXT_BLUR.with(|b| b.replace(blur));
+    let out = f();
+    TEXT_BLUR.with(|b| b.set(was));
+    out
 }
 
 #[derive(Debug, Clone, Default)]
@@ -54,6 +70,7 @@ impl Cached for Geometry {
                 meshes,
                 images,
                 text,
+                ..
             } => {
                 let images = if images.is_empty() {
                     None
@@ -107,6 +124,7 @@ pub struct Frame {
     meshes: Vec<Mesh>,
     images: Vec<Image>,
     text: Vec<Text>,
+    blurs: Vec<f32>,
     transforms: Transforms,
     fill_tessellator: tessellation::FillTessellator,
     stroke_tessellator: tessellation::StrokeTessellator,
@@ -121,6 +139,7 @@ impl Frame {
             meshes: Vec::new(),
             images: Vec::new(),
             text: Vec::new(),
+            blurs: Vec::new(),
             transforms: Transforms {
                 previous: Vec::new(),
                 current: Transform(lyon::math::Transform::identity()),
@@ -360,6 +379,7 @@ impl geometry::frame::Backend for Frame {
                 shaping: text.shaping,
                 clip_bounds: self.clip_bounds,
             });
+            self.blurs.push(TEXT_BLUR.with(std::cell::Cell::get) * scale_y);
         } else {
             text.draw_with(|path, color| self.fill(&path, color));
         }
@@ -419,7 +439,10 @@ impl geometry::frame::Backend for Frame {
             .extend(frame.buffers.into_meshes(frame.clip_bounds));
 
         self.images.extend(frame.images);
+        // (Each text with its blur, the pasted ones after those there.)
+        self.blurs.resize(self.text.len(), 0.0);
         self.text.extend(frame.text);
+        self.blurs.extend(frame.blurs);
     }
 
     fn into_geometry(mut self) -> Self::Geometry {
@@ -430,6 +453,7 @@ impl geometry::frame::Backend for Frame {
             meshes: self.meshes,
             images: self.images,
             text: self.text,
+            blurs: self.blurs,
         }
     }
 

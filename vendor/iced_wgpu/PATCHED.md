@@ -28,5 +28,14 @@ Sampled with the nearest pixel, that repeated or dropped a row or column of it: 
 thicker stem in the "n" of Undavi's wordmark. The patch draws it from a whole
 pixel, at the size it was rasterized.
 
+4. `src/text.rs`, `src/layer.rs`, `src/geometry.rs` and `src/lib.rs`, text on a
+canvas: it's placed exactly (`text::Item::Group::canvas`, which turns on
+`exact_position` in Undavi's patched cryoglyph; see `vendor/cryoglyph/PATCHED.md`), so
+text a canvas moves slowly (the drifting lyrics) glides. And it can be blurred:
+`with_text_blur(px, f)` blurs the text a canvas draws while `f` runs (iced's canvas
+text has nowhere to say it), which the canvas frame keeps beside each text
+(`Geometry::Live::blurs`) and hands to cryoglyph. Widget text, and a canvas's cached
+text, are drawn as before.
+
 Drop this copy (and the `[patch.crates-io]` entry) once upstream iced fixes
-all three.
+the first three, and offers the fourth.

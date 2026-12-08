@@ -53,6 +53,15 @@ All notable changes to Undavi are listed here. The format follows
   meanwhile. Songs are kept in the preset's file, so they're shared with it. While the
   settings are open, songs leave them as they are.
 
+- Lyrics, under Lyrics → Text: **Opacity**; **Blur** (the lines away from the one being
+  sung blur, more the further they are); **Glow on the beat** (the words being sung
+  brighten with the bass or drums, with its own **Sync to** and **Intensity**, as the
+  visualizer's and the background's); and **Drifting text**, whole words or each letter
+  floating gently, in waves or each on its own, as far as its **Strength** says
+  (resting when the music does, and still where the system asks for
+  less motion). The lyrics are drawn by a patched copy of iced's text renderer
+  (vendored): placed exactly, so they glide, and blurred for real.
+
 ### Changed
 
 - There's only ever one Undavi: starting it again brings the one that's running to the

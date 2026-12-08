@@ -59,7 +59,7 @@ pub use primitive::Primitive;
 pub use settings::Settings;
 
 #[cfg(feature = "geometry")]
-pub use geometry::Geometry;
+pub use geometry::{Geometry, with_text_blur};
 
 use crate::core::renderer;
 use crate::core::{
@@ -870,6 +870,7 @@ impl graphics::geometry::Renderer for Renderer {
                 meshes,
                 images,
                 text,
+                blurs,
             } => {
                 layer.draw_mesh_group(meshes, transformation);
 
@@ -877,7 +878,7 @@ impl graphics::geometry::Renderer for Renderer {
                     layer.draw_image(image, transformation);
                 }
 
-                layer.draw_text_group(text, transformation);
+                layer.draw_text_group(text, blurs, transformation);
             }
             Geometry::Cached(cache) => {
                 if let Some(meshes) = cache.meshes {

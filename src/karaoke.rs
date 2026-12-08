@@ -7,6 +7,7 @@
 //! - Scrolling is eased; clicking a line seeks to it.
 
 use crate::lyrics::{Entry, Line, Lyrics, Word, split_words};
+use crate::settings::{Drift, DriftMotion};
 use crate::theme::{self, TEXT};
 use iced::advanced::text::Paragraph as _;
 use iced::alignment::Vertical;
@@ -14,7 +15,7 @@ use iced::mouse::{self, Cursor};
 use iced::widget::canvas::{self, Action, Event, Frame, Geometry, Path};
 use iced::widget::text::{Alignment, LineHeight, Shaping, Wrapping};
 use iced::{Color, Pixels, Point, Rectangle, Renderer, Size, Theme};
-use std::cell::{Cell, RefCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::time::Instant;
 
 /// Unsung words on the current line, and the brightest other lines.
@@ -35,6 +36,64 @@ const GLOW_RINGS: [(f32, usize, f32); 2] = [(0.045, 8, 0.11), (0.10, 12, 0.045)]
 const AFTERGLOW: f32 = 0.3;
 /// ...after the flash fades with this time constant, in seconds.
 const AFTERGLOW_TAU: f32 = 0.5;
+/// Drifting text: the furthest the words float, with Strength at 100% (a fraction of
+/// the font size), on two slow cycles at once (s), in a wave that comes around every so
+/// many font sizes along the lyrics.
+const DRIFT_MAX: f32 = 0.2;
+const DRIFT_S: (f32, f32) = (7.0, 5.0);
+const DRIFT_WAVE: f32 = 8.0;
+
+/// Blur: how much the lines furthest from the one being sung blur at most (the radius
+/// of a Gaussian blur, as a fraction of the font size), and how many rows away they are
+/// by then. The renderer blurs the glyphs (`iced_wgpu::with_text_blur`, Undavi's patch).
+const BLUR_MAX: f32 = 0.15;
+const BLUR_ROWS: f32 = 3.0;
+
+/// How much (px) a line `away` rows from where the one being sung sits blurs, for text
+/// of `size` and a blur setting of `strength` (0..=1).
+fn blur_at(strength: f32, away: f32, size: f32) -> f32 {
+    strength * BLUR_MAX * size * (away / BLUR_ROWS).clamp(0.0, 1.0)
+}
+
+/// The drifting text at lyric time `t`, in waves: how far a word (or letter) at (`x`,
+/// `y`) in the lyrics has floated, for text of `size` floating up to `far` px.
+fn drift(t: f32, x: f32, y: f32, size: f32, far: f32) -> (f32, f32) {
+    use std::f32::consts::TAU;
+    let phase = TAU * (x + 0.5 * y) / (size * DRIFT_WAVE);
+    (
+        0.6 * far * (TAU * t / DRIFT_S.0 + phase).cos(),
+        far * (TAU * t / DRIFT_S.1 + phase).sin(),
+    )
+}
+
+/// The drifting text at lyric time `t`, at random: the same, but each word (or letter)
+/// on a course of its own. Two slow cycles each way, at speeds and from starting points
+/// of its own (from where it is, so they stay its own as the lyrics scroll), make a
+/// smooth path that doesn't repeat soon. It goes no further than [`drift`] (`far` px).
+fn wander(t: f32, x: f32, y: f32, far: f32) -> (f32, f32) {
+    use std::f32::consts::TAU;
+    // Numbers 0..1 of its own: a hash of where it is (to a quarter pixel).
+    let seed = ((x * 4.0).round() as i32 as u32).wrapping_mul(0x9E37_79B9)
+        ^ ((y * 4.0).round() as i32 as u32).wrapping_mul(0x85EB_CA6B);
+    let unit = |k: u32| {
+        let mut h = seed ^ k.wrapping_mul(0xC2B2_AE35);
+        h ^= h >> 16;
+        h = h.wrapping_mul(0x7FEB_352D);
+        h ^= h >> 15;
+        h = h.wrapping_mul(0x846C_A68B);
+        h ^= h >> 16;
+        h as f32 / u32::MAX as f32
+    };
+    // A cycle of about `period` seconds (0.7 to 1.3 times it), from a start of its own.
+    let cycle = |k: u32, period: f32| {
+        let speed = TAU / (period * (0.7 + 0.6 * unit(k)));
+        (t * speed + TAU * unit(k + 1)).sin()
+    };
+    (
+        0.6 * far * 0.5 * (cycle(0, DRIFT_S.0) + cycle(2, 1.7 * DRIFT_S.0)),
+        far * 0.5 * (cycle(4, DRIFT_S.1) + cycle(6, 1.7 * DRIFT_S.1)),
+    )
+}
 
 /// One piece of text to draw: content, position, opacity, glow strength (0..=1).
 struct Piece<'s> {
@@ -60,8 +119,19 @@ pub struct LyricsView<'a, M> {
     pub progress: Option<f32>,
     pub placement: Placement,
     pub font_size: f32,
-    /// Strength of the glow on lit characters, 0..=1 (0 = off).
+    /// Strength of the glow on lit characters, 0 (off) and up: 1 is the Glow setting
+    /// at full, and the beat glow adds to it.
     pub glow: f32,
+    /// How opaque it all is, 0..=1.
+    pub opacity: f32,
+    /// How much the lines away from the one being sung blur, 0..=1 (see [`BLUR_MAX`]).
+    pub blur: f32,
+    /// Whether the words, or each letter, float gently.
+    pub drift: Drift,
+    /// How: in waves, or each on its own.
+    pub drift_motion: DriftMotion,
+    /// How far, 0..=1 of the furthest they go (see [`DRIFT_MAX`]).
+    pub drift_strength: f32,
     /// Fill words as they're sung; `false` lights whole lines, ignoring word timing.
     pub word_sync: bool,
     pub on_seek: fn(f32) -> M,
@@ -88,7 +158,13 @@ struct Item {
     words: Vec<(usize, f32, f32, f32)>,
     /// Text pieces for plain lyrics (synced lines use their `Line::words`).
     plain: Vec<String>,
+    /// Each word's letters (see [`LyricsView::letter_spans`]), worked out the first
+    /// time they're needed.
+    letters: OnceCell<Vec<Vec<Span>>>,
 }
+
+/// A letter of a word: its bytes in it, and where it starts and ends across it.
+type Span = (usize, usize, f32, f32);
 
 fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
     // A zero-width or infinite edge (inf - inf is NaN) acts as a plain step.
@@ -187,6 +263,7 @@ impl<M> LyricsView<'_, M> {
                         height,
                         words,
                         plain: Vec::new(),
+                        letters: OnceCell::new(),
                     });
                     y += height + gap;
                 }
@@ -205,6 +282,7 @@ impl<M> LyricsView<'_, M> {
                         height,
                         words,
                         plain,
+                        letters: OnceCell::new(),
                     });
                     y += height + gap;
                 }
@@ -234,6 +312,42 @@ impl<M> LyricsView<'_, M> {
     }
 
     /// Where the view should be scrolled to right now.
+    /// Where (down from the top) the middle of the line being sung settles.
+    fn anchor(&self, height: f32) -> f32 {
+        match self.placement {
+            Placement::Strip => height / 2.0,
+            Placement::Column => height * 0.38,
+        }
+    }
+
+    /// Where each letter of `label` is in it, measured.
+    fn letter_spans(&self, label: &str) -> Vec<Span> {
+        let bounds: Vec<usize> = (label.char_indices().map(|(b, _)| b))
+            .chain([label.len()])
+            .collect();
+        let offsets: Vec<f32> = (bounds.iter())
+            .map(|&b| {
+                if b == 0 {
+                    0.0
+                } else {
+                    self.measure(&label[..b])
+                }
+            })
+            .collect();
+        (bounds.windows(2).zip(offsets.windows(2)))
+            .map(|(b, x)| (b[0], b[1], x[0], x[1]))
+            .collect()
+    }
+
+    /// The letters of each word of an item (the `k`th word's text is `word(k)`).
+    fn item_letters<'i>(&self, item: &'i Item, word: impl Fn(usize) -> &'i str) -> &'i [Vec<Span>] {
+        item.letters.get_or_init(|| {
+            (item.words.iter())
+                .map(|&(k, ..)| self.letter_spans(word(k).trim()))
+                .collect()
+        })
+    }
+
     fn target_scroll(&self, laid: &Laid, height: f32) -> f32 {
         match self.lyrics {
             Lyrics::Synced { entries, .. } => {
@@ -241,11 +355,7 @@ impl<M> LyricsView<'_, M> {
                 let Some(item) = laid.items.get(i) else {
                     return 0.0;
                 };
-                let anchor = match self.placement {
-                    Placement::Strip => height / 2.0,
-                    Placement::Column => height * 0.38,
-                };
-                item.y + item.height / 2.0 - anchor
+                item.y + item.height / 2.0 - self.anchor(height)
             }
             _ => {
                 let p = self.progress.unwrap_or(0.0);
@@ -376,6 +486,21 @@ impl<M> canvas::Program<M> for LyricsView<'_, M> {
         };
 
         let row_h = self.row_height();
+        // Drifting text: where a word or letter (at its place in the lyrics) has floated
+        // to. Letters float on their own; a word's letters together.
+        let far = DRIFT_MAX * self.drift_strength * size;
+        let float = |x: f32, y: f32| match (self.drift, self.drift_motion) {
+            (Drift::Off, _) => (0.0, 0.0),
+            (_, DriftMotion::Waves) => drift(self.time, x, y, size, far),
+            (_, DriftMotion::Random) => wander(self.time, x, y, far),
+        };
+        let letters = self.drift == Drift::Letters;
+        // Text, sharp or blurred by `blur` px.
+        let put = |frame: &mut Frame, content: &str, at: Point, a: f32, blur: f32| {
+            let piece = text(content, at, Color { a, ..TEXT });
+            iced_wgpu::with_text_blur(blur, || frame.fill_text(piece));
+        };
+        let anchor = self.anchor(h);
         for (i, item) in laid.items.iter().enumerate() {
             let top = item.y - scroll;
             if top > h || top + item.height < 0.0 {
@@ -391,7 +516,7 @@ impl<M> canvas::Program<M> for LyricsView<'_, M> {
                     Placement::Column => top + row_y + row_h / 2.0,
                     Placement::Strip => mid,
                 };
-                smoothstep(0.0, fade, at) * smoothstep(0.0, fade, h - at)
+                smoothstep(0.0, fade, at) * smoothstep(0.0, fade, h - at) * self.opacity
             };
             // (The most any row of it shows.)
             let rows = (item.height / row_h).round().max(1.0) as usize;
@@ -401,6 +526,15 @@ impl<M> canvas::Program<M> for LyricsView<'_, M> {
             if edge <= 0.01 {
                 continue;
             }
+            // Blurred by how far it is from where the line being sung sits (that one stays
+            // sharp); lyrics without timing have none, so they don't blur.
+            let blur = match self.lyrics {
+                Lyrics::Synced { .. } if self.blur > 0.0 => {
+                    let away = ((mid - anchor).abs() - item.height / 2.0).max(0.0) / row_h;
+                    blur_at(self.blur, away, size)
+                }
+                _ => 0.0,
+            };
             let distance = active.map(|a| a.abs_diff(i)).unwrap_or(i + 1);
             let resting = match (self.placement, distance) {
                 (_, 0) | (_, 1) => NEAR_ALPHA,
@@ -410,26 +544,31 @@ impl<M> canvas::Program<M> for LyricsView<'_, M> {
 
             match self.lyrics {
                 Lyrics::Plain { .. } => {
-                    for &(k, x, y, _) in &item.words {
+                    let spans = letters.then(|| self.item_letters(item, |k| &item.plain[k]));
+                    for (wi, &(k, x, y, ww)) in item.words.iter().enumerate() {
                         let a = 0.7 * edge_at(y);
-                        frame.fill_text(text(
-                            item.plain[k].trim(),
-                            Point::new(x, top + y),
-                            Color { a, ..TEXT },
-                        ));
+                        let label = item.plain[k].trim();
+                        let whole = [(0, label.len(), 0.0, ww)];
+                        let parts = spans.map_or(&whole[..], |s| &s[wi]);
+                        for &(b0, b1, x0, _) in parts {
+                            let (dx, dy) = float(x + x0, item.y + y);
+                            let at = Point::new(x + x0 + dx, top + y + dy);
+                            frame.fill_text(text(&label[b0..b1], at, Color { a, ..TEXT }));
+                        }
                     }
                 }
                 Lyrics::Synced { entries, .. } => match &entries[i] {
                     Entry::Line(line) => {
                         let lit = self.activeness(i);
                         let mut pieces: Vec<Piece<'_>> = Vec::new();
-                        for &(k, x, y, ww) in &item.words {
+                        let word_text = |k: usize| line.words[k].text.as_str();
+                        let spans = letters.then(|| self.item_letters(item, word_text));
+                        for (wi, &(k, x, y, ww)) in item.words.iter().enumerate() {
                             let edge = edge_at(y);
                             let word = &line.words[k];
                             let (p, end) = self.word_fill(line, word);
                             let label = word.text.trim();
                             let lift = LIFT * size * lit * (1.0 - (1.0 - p).powi(2));
-                            let at = Point::new(x, top + y - lift);
                             let dim = edge * (resting + (UNSUNG_ALPHA - resting) * lit);
                             let bright = edge * (resting + (1.0 - resting) * lit);
                             // Full glow while being sung, then an afterglow that settles.
@@ -440,50 +579,33 @@ impl<M> canvas::Program<M> for LyricsView<'_, M> {
                                 AFTERGLOW + (1.0 - AFTERGLOW) * (-since / AFTERGLOW_TAU).exp()
                             } * lit
                                 * edge;
-                            if lit <= 0.001 || p <= 0.0 {
-                                pieces.push(Piece {
-                                    text: label,
-                                    at,
-                                    alpha: dim,
-                                    glow: 0.0,
-                                });
-                            } else if p >= 1.0 {
-                                pieces.push(Piece {
-                                    text: label,
-                                    at,
-                                    alpha: bright,
-                                    glow: word_glow,
-                                });
-                            } else {
-                                // Karaoke fill. Canvas clipping doesn't apply to text, so the word
-                                // being sung is drawn per character, brightening as the fill passes.
-                                let fill_x = ww * p;
-                                let bounds: Vec<usize> = label
-                                    .char_indices()
-                                    .map(|(b, _)| b)
-                                    .chain(std::iter::once(label.len()))
-                                    .collect();
-                                let offsets: Vec<f32> = bounds
-                                    .iter()
-                                    .map(|&b| {
-                                        if b == 0 {
-                                            0.0
-                                        } else {
-                                            self.measure(&label[..b])
-                                        }
-                                    })
-                                    .collect();
-                                for k in 0..bounds.len() - 1 {
-                                    let (x0, x1) = (offsets[k], offsets[k + 1]);
-                                    let lit_part =
-                                        ((fill_x - x0) / (x1 - x0).max(0.5)).clamp(0.0, 1.0);
-                                    pieces.push(Piece {
-                                        text: &label[bounds[k]..bounds[k + 1]],
-                                        at: Point::new(at.x + x0, at.y),
-                                        alpha: dim + (bright - dim) * lit_part,
-                                        glow: word_glow * lit_part,
-                                    });
+                            // How far it's filled. Canvas clipping doesn't apply to text, so
+                            // a word being filled is drawn letter by letter, each brightening
+                            // as the fill passes; so is every word when letters float.
+                            let filled = if lit <= 0.001 { 0.0 } else { p };
+                            let whole = [(0, label.len(), 0.0, ww)];
+                            let measured;
+                            let parts: &[Span] = match spans {
+                                Some(s) => &s[wi],
+                                None if filled > 0.0 && filled < 1.0 => {
+                                    measured = self.letter_spans(label);
+                                    &measured
                                 }
+                                None => &whole,
+                            };
+                            for &(b0, b1, x0, x1) in parts {
+                                let lit_part = if filled >= 1.0 {
+                                    1.0
+                                } else {
+                                    ((ww * filled - x0) / (x1 - x0).max(0.5)).clamp(0.0, 1.0)
+                                };
+                                let (dx, dy) = float(if letters { x + x0 } else { x }, item.y + y);
+                                pieces.push(Piece {
+                                    text: &label[b0..b1],
+                                    at: Point::new(x + x0 + dx, top + y - lift + dy),
+                                    alpha: dim + (bright - dim) * lit_part,
+                                    glow: word_glow * lit_part,
+                                });
                             }
                         }
                         // Glow first, underneath: soft copies in rings around each lit piece.
@@ -505,14 +627,7 @@ impl<M> canvas::Program<M> for LyricsView<'_, M> {
                             }
                         }
                         for piece in &pieces {
-                            frame.fill_text(text(
-                                piece.text,
-                                piece.at,
-                                Color {
-                                    a: piece.alpha,
-                                    ..TEXT
-                                },
-                            ));
+                            put(&mut frame, piece.text, piece.at, piece.alpha, blur);
                         }
                     }
                     Entry::Interlude { start, end } => {
@@ -607,9 +722,79 @@ mod tests {
             placement: Placement::Column,
             font_size: 28.0,
             glow: 0.5,
+            opacity: 1.0,
+            blur: 0.0,
+            drift: Drift::Off,
+            drift_motion: DriftMotion::Waves,
+            drift_strength: 0.35,
             word_sync: true,
             on_seek: |t| t,
         }
+    }
+
+    #[test]
+    fn lines_blur_more_the_further_they_are_from_the_one_sung() {
+        let size = 30.0;
+        assert_eq!(blur_at(1.0, 0.0, size), 0.0);
+        assert!(blur_at(1.0, 1.0, size) < blur_at(1.0, 2.0, size));
+        // As far as it goes from three rows on, and nothing with the setting at 0.
+        assert_eq!(blur_at(1.0, 3.0, size), blur_at(1.0, 9.0, size));
+        assert!((blur_at(1.0, 3.0, size) - BLUR_MAX * size).abs() < 1e-4);
+        assert_eq!(blur_at(0.0, 9.0, size), 0.0);
+    }
+
+    #[test]
+    fn a_words_letters_cover_it_in_order() {
+        let lyrics = Lyrics::Instrumental;
+        let v = view(&lyrics, 0.0);
+        let spans = v.letter_spans("glide");
+        let letters: String = spans.iter().map(|&(a, b, ..)| &"glide"[a..b]).collect();
+        assert_eq!(letters, "glide");
+        assert!(
+            spans
+                .windows(2)
+                .all(|w| w[0].3 == w[1].2 && w[0].2 < w[1].2)
+        );
+        assert!((spans.last().unwrap().3 - v.measure("glide")).abs() < 1e-3);
+    }
+
+    #[test]
+    fn random_drift_is_smooth_its_own_and_no_further() {
+        let size = 30.0;
+        let far = 0.35 * DRIFT_MAX * size;
+        for k in 0..400 {
+            let t = k as f32 * 0.05;
+            let (dx, dy) = wander(t, 37.0 * k as f32, 11.0, far);
+            assert!(
+                dx.abs() <= 0.6 * far + 1e-4 && dy.abs() <= far + 1e-4,
+                "{dx} {dy}"
+            );
+            // Smooth: a frame later, it's barely moved.
+            let (nx, ny) = wander(t + 1.0 / 60.0, 37.0 * k as f32, 11.0, far);
+            assert!((nx - dx).abs() < 0.05 && (ny - dy).abs() < 0.05);
+        }
+        // The same place, the same course; neighbors, courses of their own.
+        assert_eq!(wander(3.0, 100.0, 40.0, far), wander(3.0, 100.0, 40.0, far));
+        let here = wander(3.0, 100.0, 40.0, far);
+        let next = wander(3.0, 118.0, 40.0, far);
+        assert!((here.0 - next.0).abs() + (here.1 - next.1).abs() > 0.01);
+    }
+
+    #[test]
+    fn drifting_words_float_a_little_and_not_all_alike() {
+        let size = 30.0;
+        let far = 0.35 * DRIFT_MAX * size;
+        for k in 0..200 {
+            let (dx, dy) = drift(k as f32 * 0.1, 40.0 * k as f32, 0.0, size, far);
+            assert!(dx.abs() <= far && dy.abs() <= far, "{dx} {dy}");
+        }
+        // It moves, and words along a line are at different points of the wave.
+        let at = |t, x| drift(t, x, 0.0, size, far);
+        assert_ne!(at(0.0, 0.0), at(1.0, 0.0));
+        assert_ne!(at(0.0, 0.0), at(0.0, 3.0 * size));
+        // Stronger, further.
+        let strong = drift(1.0, 0.0, 0.0, size, 2.0 * far);
+        assert!((strong.1 - 2.0 * at(1.0, 0.0).1).abs() < 1e-4);
     }
 
     #[test]

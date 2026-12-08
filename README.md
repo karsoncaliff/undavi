@@ -267,8 +267,10 @@ saturation, brightness, contrast, an accent tint, a vignette and film grain.
 ### Now playing, Playback bar, Lyrics, Controls and General
 
 How the current track is shown, how the playback bar looks (its style, what's in it,
-and the seek bar's curve, thickness, handle and times), the lyrics' size, glow and
-timing, the keyboard shortcuts, how far a step of seeking or volume goes, what the mouse
+and the seek bar's curve, thickness, handle and times), the lyrics' size,
+opacity, blur (of the lines away from the one being sung), glow (on the beat too, if you
+like), drifting (whole words or each letter, in waves or at random, as strongly as you
+like) and timing, the keyboard shortcuts, how far a step of seeking or volume goes, what the mouse
 does over the bars, when the controls hide, the frame rate, (where the desktop allows it)
 staying on top, whether Undavi checks for updates and installs them, and whether that
 includes unstable versions.

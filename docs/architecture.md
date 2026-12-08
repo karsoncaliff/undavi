@@ -128,16 +128,30 @@ that wouldn't do anything. What's specific to a system is in a module of that na
 
 ## The patched iced_wgpu
 
-`vendor/iced_wgpu` is a copy of iced_wgpu 0.14.0 with two fixes, used through
+`vendor/iced_wgpu` is a copy of iced_wgpu 0.14.0 with four changes, used through
 `[patch.crates-io]`:
 
 1. iced picked a 16-bit float surface on some NVIDIA/Vulkan drivers, which made
    every color much lighter.
 2. Full-color SVGs (the wordmark) got dark edges, because premultiplied pixels
    were blended as straight alpha.
+3. An SVG centered at half a pixel was drawn a pixel too wide or narrow, which
+   doubled a stem of the wordmark.
+4. Text drawn on a canvas (the lyrics) is placed exactly, and can be blurred
+   (`iced_wgpu::with_text_blur`), with the patched cryoglyph below.
 
 `vendor/iced_wgpu/PATCHED.md` has the details. Drop the copy once upstream iced
-has both fixes.
+has the fixes, and offers the fourth.
+
+## The patched cryoglyph
+
+`vendor/cryoglyph` is a copy of cryoglyph 0.1.0 (iced's text renderer), used through
+`[patch.crates-io]`. cosmic-text places a glyph on quarter pixels across and whole
+pixels up and down, so text that moves slowly steps instead of gliding; and there's no
+blur. The patch adds two options: placing glyphs exactly (unhinted, drawn at the
+nearest quarter pixel and moved by the rest, sampled smoothly) and a Gaussian blur of
+the glyphs. The patched iced_wgpu turns them on for canvas text only (the lyrics); the
+rest of the text is drawn as before. `vendor/cryoglyph/PATCHED.md` has the details.
 
 ## The patched symphonia-format-riff
 

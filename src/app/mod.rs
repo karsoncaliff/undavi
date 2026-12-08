@@ -11,7 +11,7 @@ use crate::monitor::{Monitor, Reading};
 use crate::platform::{Platform, ReducedMotion};
 use crate::settings::{
     self as config, ACCENT_BLUE, Accent, Action, BackgroundSettings, BarsScroll, ColorSettings,
-    Combo, ControlSettings, DEFAULT_CUSTOM, DoubleClick, GeneralSettings, LyricsSettings,
+    Combo, ControlSettings, DEFAULT_CUSTOM, DoubleClick, Drift, GeneralSettings, LyricsSettings,
     MonitorSettings, NowPlayingSettings, Palette, PlaybackSettings, SectionId, Sections,
     ShaderEffect, SilenceMode, Stored, TuningSettings, UpdateSettings,
 };
@@ -136,6 +136,10 @@ pub struct App {
     pub(crate) bg_beat: BeatGlow,
     /// Eased background pulse, 0..=1.
     pub(crate) bg_pulse: f32,
+    /// Separate detector for the lyrics' beat glow (it has its own Bass/Drums setting).
+    lyrics_beat: BeatGlow,
+    /// Eased lyrics glow on the beat, 0..=1.
+    lyrics_pulse: f32,
     pub(crate) last_audio: Option<Instant>,
     /// Noise gate: whether there's sound to show right now.
     pub(crate) gate: Gate,
@@ -328,6 +332,13 @@ impl UpdateState {
             UpdateState::None | UpdateState::Installing { shown: false, .. }
         )
     }
+}
+
+/// Ease a beat pulse toward `target` over `dt` seconds: quick to swell, slow to settle
+/// (time constants in seconds), so it breathes rather than flickers.
+fn ease_pulse(pulse: &mut f32, target: f32, dt: f32, (rise, fall): (f32, f32)) {
+    let tau = if target > *pulse { rise } else { fall };
+    *pulse += (target - *pulse) * (1.0 - (-dt / tau).exp());
 }
 
 /// Run `f` on a thread of its own named `name`, and resolve with its result.
@@ -554,6 +565,8 @@ impl App {
             beat: BeatGlow::default(),
             bg_beat: BeatGlow::default(),
             bg_pulse: 0.0,
+            lyrics_beat: BeatGlow::default(),
+            lyrics_pulse: 0.0,
             last_audio: None,
             gate: Gate::default(),
             meter: Meter::default(),
@@ -1714,8 +1727,17 @@ impl App {
         } else {
             0.0
         };
-        let tau = if target > self.bg_pulse { 0.06 } else { 0.35 };
-        self.bg_pulse += (target - self.bg_pulse) * (1.0 - (-dt / tau).exp());
+        ease_pulse(&mut self.bg_pulse, target, dt, (0.06, 0.35));
+        // The lyrics' glow on the beat: the same, with its own detector.
+        let l = &self.sections.lyrics;
+        let target = if l.show && l.beat_glow {
+            let pulse =
+                (self.lyrics_beat).update(frame.as_ref(), l.glow_source, beat_sensitivity, dt);
+            pulse * f32::from(l.beat_amount) / 100.0
+        } else {
+            0.0
+        };
+        ease_pulse(&mut self.lyrics_pulse, target, dt, (0.05, 0.3));
         let bins = BarMap::for_engine(&self.vis_engine).bins(self.vis_engine.bar_count);
         if let Some(sensitivity) =
             self.processor
@@ -1923,7 +1945,17 @@ impl App {
             progress,
             placement,
             font_size,
-            glow: self.sections.lyrics.glow as f32 / 100.0,
+            glow: self.sections.lyrics.glow as f32 / 100.0 + self.lyrics_pulse,
+            opacity: f32::from(self.sections.lyrics.opacity) / 100.0,
+            blur: f32::from(self.sections.lyrics.blur) / 100.0,
+            // (Still where the system asks for less motion.)
+            drift: if self.reduced_motion.on() {
+                Drift::Off
+            } else {
+                self.sections.lyrics.drift
+            },
+            drift_motion: self.sections.lyrics.drift_motion,
+            drift_strength: f32::from(self.sections.lyrics.drift_strength) / 100.0,
             word_sync: self.sections.lyrics.word_sync,
             on_seek: Message::SeekLyric,
         })
@@ -2029,6 +2061,7 @@ impl App {
             || !bars_settled
             || self.beat.pulse() > 0.01
             || self.bg_pulse > 0.005
+            || self.lyrics_pulse > 0.005
             || (self.ui_alpha > 0.0 && self.ui_alpha < 1.0)
             || self.fading_out.is_some()
             || self.processor.calibration_remaining().is_some()
@@ -4763,6 +4796,19 @@ mod tests {
         assert!(app.settings.picking.is_some());
         send(&mut app, M::Page(SectionId::Colors.into()));
         assert!(app.settings.picking.is_none());
+    }
+
+    #[test]
+    fn a_beat_pulse_swells_quickly_and_settles_slowly() {
+        let mut pulse = 0.0;
+        ease_pulse(&mut pulse, 1.0, 0.05, (0.05, 0.3));
+        let up = pulse;
+        assert!((0.6..0.7).contains(&up), "{up}");
+        ease_pulse(&mut pulse, 0.0, 0.05, (0.05, 0.3));
+        assert!(pulse > up * 0.8, "{pulse}");
+        // A long frame lands on it.
+        ease_pulse(&mut pulse, 0.0, 10.0, (0.05, 0.3));
+        assert!(pulse < 1e-6);
     }
 
     #[test]

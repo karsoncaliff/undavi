@@ -857,10 +857,28 @@ pub struct LyricsSettings {
     pub show: bool,
     /// Text size, 70..=150 %.
     pub size: u8,
+    /// How opaque the lyrics are (text and glow), 10..=100 %.
+    pub opacity: u8,
+    /// How much the lines away from the one being sung blur (more the further they
+    /// are), 0..=100 (0 = off).
+    pub blur: u8,
     /// Shifts the timing, -2000..=2000 ms (positive shows lines earlier).
     pub offset_ms: i16,
     /// Glow on lit characters, 0..=100 (0 = off).
     pub glow: u8,
+    /// The glow on the words being sung brightens on the beat, as the visualizer's
+    /// and the background's can (with no glow, they glow on the beat only).
+    pub beat_glow: bool,
+    /// What it follows.
+    pub glow_source: GlowSource,
+    /// How much brighter, 0..=100 %.
+    pub beat_amount: u8,
+    /// Whether the words, or each letter, float gently.
+    pub drift: Drift,
+    /// How they float: in waves along the lines, or each on its own.
+    pub drift_motion: DriftMotion,
+    /// How far they float, 10..=100 % (of the furthest they go).
+    pub drift_strength: u8,
     /// Fill each word as it's sung when the lyrics have word timing. Off lights
     /// whole lines at once, even for word-synced lyrics.
     pub word_sync: bool,
@@ -871,8 +889,16 @@ impl Default for LyricsSettings {
         Self {
             show: true,
             size: 100,
+            opacity: 100,
+            blur: 0,
             offset_ms: 0,
             glow: 60,
+            beat_glow: false,
+            glow_source: GlowSource::Bass,
+            beat_amount: 50,
+            drift: Drift::Off,
+            drift_motion: DriftMotion::Waves,
+            drift_strength: 35,
             word_sync: true,
         }
     }
@@ -884,8 +910,36 @@ impl LyricsSettings {
         self.size = self.size.clamp(70, 150);
         self.offset_ms = (self.offset_ms.clamp(-2000, 2000) / 50) * 50;
         self.glow = self.glow.min(100);
+        self.beat_amount = self.beat_amount.min(100);
+        self.opacity = self.opacity.clamp(10, 100);
+        self.blur = self.blur.min(100);
+        self.drift_strength = self.drift_strength.clamp(10, 100);
         self
     }
+}
+
+/// What floats in the lyrics (Drifting text).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Drift {
+    /// Nothing: they stay still.
+    #[default]
+    Off,
+    /// Each word, whole.
+    Words,
+    /// Each letter, on its own.
+    Letters,
+}
+
+/// How the lyrics float (with Drifting text on).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DriftMotion {
+    /// In waves along the lines: words (or letters) next to each other float alike.
+    #[default]
+    Waves,
+    /// Each on its own course, at its own pace.
+    Random,
 }
 
 /// The General section: the controls and the window.

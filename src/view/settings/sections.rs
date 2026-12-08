@@ -13,10 +13,11 @@ use crate::icons;
 use crate::lyrics::{Entry as LyricEntry, Lyrics, Source as LyricsSource, Status as LyricsStatus};
 use crate::settings::{
     ACCENT_BLUE, Accent, Action, ActionGroup, AdaptSpeed, BackgroundSettings, BarValue, BarsScroll,
-    ColorSettings, ControlSettings, Detail, DoubleClick, FREQ_MIN_GAP, FrameRate, FreqScale,
-    GATE_OFF, GeneralSettings, GradientDir, LEVEL_MIN_SPAN, LyricsSettings, MAX_DELAY_MS,
-    NowPlayingMode, NowPlayingSettings, Palette, PlaybackSettings, PlaybackStyle, SectionId,
-    SeekHandle, SilenceMode, TuningSettings, UpdateSettings, format_db, format_hz, slider_to_hz,
+    ColorSettings, ControlSettings, Detail, DoubleClick, Drift, DriftMotion, FREQ_MIN_GAP,
+    FrameRate, FreqScale, GATE_OFF, GeneralSettings, GlowSource, GradientDir, LEVEL_MIN_SPAN,
+    LyricsSettings, MAX_DELAY_MS, NowPlayingMode, NowPlayingSettings, Palette, PlaybackSettings,
+    PlaybackStyle, SectionId, SeekHandle, SilenceMode, TuningSettings, UpdateSettings, format_db,
+    format_hz, slider_to_hz,
 };
 use crate::shaders::settings::{Type, Value};
 use crate::shaders::{self, Kind as ShaderKind};
@@ -212,7 +213,16 @@ impl App {
             SectionId::Lyrics => {
                 let mut out = vec![o("Lyrics", &["Show lyrics"])];
                 if self.sections.lyrics.show {
-                    out.push(o("Text", &["Text size", "Glow", "Word by word"]));
+                    let mut text = vec!["Text size", "Opacity", "Blur", "Glow", "Glow on the beat"];
+                    if self.sections.lyrics.beat_glow {
+                        text.extend(["Sync to", "Intensity"]);
+                    }
+                    text.push("Drifting text");
+                    if self.sections.lyrics.drift != Drift::Off {
+                        text.extend(["Motion", "Strength"]);
+                    }
+                    text.push("Word by word");
+                    out.push(o("Text", &text));
                     out.push(o(
                         "Timing",
                         &["Timing", "Earlier -> Timing", "Later -> Timing"],
@@ -1657,7 +1667,7 @@ impl App {
             return vec![show];
         }
         let show = show.push(rows.note(self.lyrics_status_text()));
-        let text = rows
+        let mut text = rows
             .group("Text")
             .push(rows.on(&["size"]).slider(
                 "lyrics-size",
@@ -1667,6 +1677,28 @@ impl App {
                 l.size as f32,
                 (70.0, 150.0, 5.0),
                 set(|l, x| l.size = x as u8),
+            ))
+            .push(rows.on(&["opacity"]).slider(
+                "lyrics-opacity",
+                "Opacity",
+                None,
+                format!("{}%", l.opacity),
+                l.opacity as f32,
+                (10.0, 100.0, 5.0),
+                set(|l, x| l.opacity = x as u8),
+            ))
+            .push(rows.on(&["blur"]).slider(
+                "lyrics-blur",
+                "Blur",
+                Some("The lines away from the one being sung, more the further they are"),
+                if l.blur == 0 {
+                    "Off".to_string()
+                } else {
+                    format!("{}%", l.blur)
+                },
+                l.blur as f32,
+                (0.0, 100.0, 5.0),
+                set(|l, x| l.blur = x as u8),
             ))
             .push(rows.on(&["glow"]).slider(
                 "lyrics-glow",
@@ -1680,14 +1712,91 @@ impl App {
                 l.glow as f32,
                 (0.0, 100.0, 5.0),
                 set(|l, x| l.glow = x as u8),
-            ))
-            .push(rows.on(&["word_sync"]).switch(
-                "lyrics-word-sync",
-                "Word by word",
-                Some("Fill each word as it's sung, when the lyrics have word timing"),
-                l.word_sync,
-                with(&|n| n.word_sync = !n.word_sync),
             ));
+        text = text.push(rows.on(&["beat_glow"]).switch(
+            "lyrics-beat-glow",
+            "Glow on the beat",
+            Some("The words being sung brighten with the bass or drums"),
+            l.beat_glow,
+            with(&|n| n.beat_glow = !n.beat_glow),
+        ));
+        if l.beat_glow {
+            text = text
+                .push(
+                    rows.on(&["glow_source"]).segmented(
+                        "lyrics-glow-source",
+                        "Sync to",
+                        None,
+                        [(GlowSource::Bass, "Bass"), (GlowSource::Drums, "Drums")]
+                            .into_iter()
+                            .map(|(g, label)| {
+                                seg(label, l.glow_source == g, with(&|n| n.glow_source = g))
+                            })
+                            .collect(),
+                        true,
+                    ),
+                )
+                .push(rows.on(&["beat_amount"]).slider(
+                    "lyrics-beat-amount",
+                    "Intensity",
+                    None,
+                    format!("{}%", l.beat_amount),
+                    l.beat_amount as f32,
+                    (0.0, 100.0, 5.0),
+                    set(|l, x| l.beat_amount = x as u8),
+                ));
+        }
+        text = text.push(
+            rows.on(&["drift"]).segmented(
+                "lyrics-drift",
+                "Drifting text",
+                Some("The words, or each letter, float gently"),
+                [
+                    (Drift::Off, "Off"),
+                    (Drift::Words, "Words"),
+                    (Drift::Letters, "Letters"),
+                ]
+                .into_iter()
+                .map(|(d, label)| seg(label, l.drift == d, with(&|n| n.drift = d)))
+                .collect(),
+                true,
+            ),
+        );
+        if l.drift != Drift::Off {
+            text = text.push(
+                rows.on(&["drift_motion"]).segmented(
+                    "lyrics-drift-motion",
+                    "Motion",
+                    Some("In waves along the lines, or each on its own"),
+                    [
+                        (DriftMotion::Waves, "Waves"),
+                        (DriftMotion::Random, "Random"),
+                    ]
+                    .into_iter()
+                    .map(|(m, label)| {
+                        seg(label, l.drift_motion == m, with(&|n| n.drift_motion = m))
+                    })
+                    .collect(),
+                    true,
+                ),
+            );
+            text = text.push(rows.on(&["drift_strength"]).slider(
+                "lyrics-drift-strength",
+                "Strength",
+                Some("How far they float"),
+                format!("{}%", l.drift_strength),
+                l.drift_strength as f32,
+                (10.0, 100.0, 5.0),
+                set(|l, x| l.drift_strength = x as u8),
+            ));
+        }
+        let text = text.push(rows.on(&["word_sync"]).switch(
+            "lyrics-word-sync",
+            "Word by word",
+            Some("Fill each word as it's sung, when the lyrics have word timing"),
+            l.word_sync,
+            with(&|n| n.word_sync = !n.word_sync),
+        ));
         let timing = rows.group("Timing").push(rows.on(&["offset_ms"]).slider(
             "lyrics-timing",
             "Timing",
